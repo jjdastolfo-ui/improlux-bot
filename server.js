@@ -8,6 +8,11 @@ const fs = require("fs");
 
 // Cheques de terceros y eventos del campo. Si faltara alguno, el server tiene
 // que levantar igual, así que van envueltos.
+// Qué cuesta tener el bot andando. Sin medirlo no se puede decidir nada.
+let uso = null;
+try { uso = require("./uso.js"); }
+catch (e) { console.log("⚠️  uso.js no disponible:", e.message); }
+
 let cheques = null;
 try { cheques = require("./cheques.js"); }
 catch (e) { console.log("⚠️  cheques.js no disponible:", e.message); }
@@ -343,6 +348,7 @@ try { db.exec(`CREATE TABLE IF NOT EXISTS diario_campo (
   created_at TEXT DEFAULT (datetime('now'))
 )`); } catch(e) {}
 // La cartera de cheques: columnas nuevas sobre la tabla cheques que ya existe.
+try { if (uso) uso.init(db); } catch (e) { console.log("⚠️  uso.init:", e.message); }
 try { if (cheques) cheques.init(db); } catch (e) { console.log("⚠️  cheques.init:", e.message); }
 // Índices del diario, y la tabla por si alguna base todavía no la tiene.
 try { if (eventos) eventos.init(db, "LA AMISTAD"); } catch (e) { console.log("⚠️  eventos.init:", e.message); }
@@ -1785,7 +1791,7 @@ function detectarNotaCampo(body){
   }
   return null;
 }
-async function procesarMensaje(body, mediaUrl, mediaType) {
+async function procesarMensaje(body, mediaUrl, mediaType, canal = "web") {
   const usuario = "improlux";
   const historial = getHistorial(usuario);
   const hoy = new Date().toISOString().slice(0,10);
@@ -1838,7 +1844,7 @@ Respondé *SI* para confirmar o corregí lo que necesites.`;
       const transcripcion = await procesarAudio(mediaUrl, mediaType);
       if (!transcripcion) return "🎤 No pude transcribir el audio. Intentá de nuevo.";
       // Procesar la transcripción como si fuera texto normal
-      return await procesarMensaje(transcripcion, null, null);
+      return await procesarMensaje(transcripcion, null, null, canal);
     } catch(e) {
       console.error("Error audio:", e.message);
       return `❌ Error procesando audio: ${e.message}`;
@@ -1955,16 +1961,25 @@ Respondé *SI* para confirmar o corregí lo que necesites.`;
 
   // Loop de tool-use: el modelo puede consultar la base (SELECT) las veces que necesite antes de responder.
   const mensajes = historial.map(m => ({ role: m.role, content: m.content }));
+  // El modelo sale de una variable para poder cambiarlo sin desplegar. Si no
+  // está, queda el de siempre: cambiar de modelo tiene que ser una decisión
+  // tomada a propósito, no algo que pase solo al subir código.
+  const MODELO = process.env.MODELO || "claude-sonnet-4-6";
+  const _t0 = Date.now();
+  const _uso = uso ? uso.nuevo() : null;
+
   let raw = "";
   let guard = 0;
   while (guard++ < 6) {
     const result = await anthropic.messages.create({
-      model: "claude-sonnet-4-6",
+      model: MODELO,
       max_tokens: 1500,
       system: contexto,
       tools: eventos ? [DASHBOARD_TOOL, eventos.TOOL] : [DASHBOARD_TOOL],
       messages: mensajes,
     });
+
+    if (_uso) uso.sumar(_uso, result);
 
     if (result.stop_reason === "tool_use") {
       mensajes.push({ role: "assistant", content: result.content });
@@ -1986,6 +2001,9 @@ Respondé *SI* para confirmar o corregí lo que necesites.`;
     raw = (result.content.filter(c => c.type === "text").map(c => c.text).join("\n")).trim();
     break;
   }
+
+  if (_uso) uso.registrar(db, { modelo: MODELO, canal,
+    usuario, uso: _uso, segundos: Math.round((Date.now() - _t0) / 100) / 10 });
 
   historial.push({ role: "assistant", content: raw });
   saveHistorial(usuario, historial);
@@ -2016,6 +2034,13 @@ Respondé *SI* para confirmar o corregí lo que necesites.`;
 
 // Ejecutar una acción ya parseada (usado por el chat de la app web)
 // ── LECTURA LIBRE, PARA EL BOT DE RODEO ──────────────────────────────────────
+// El gasto del bot, para mirarlo sin entrar a los logs.
+app.get("/api/uso", (req, res) => {
+  if (!uso) return res.status(503).json({ error: "uso.js no está disponible" });
+  try { res.json(uso.resumen(db, { desde: req.query.desde, hasta: req.query.hasta })); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.post("/api/consultar", (req, res) => {
   try {
     const sql = req.body && (req.body.sql || (req.body.accion && req.body.accion.sql));
@@ -2091,7 +2116,7 @@ app.post("/webhook", async (req, res) => {
     const numMedia  = parseInt(req.body.NumMedia || "0");
     const mediaUrl  = numMedia > 0 ? req.body.MediaUrl0 : null;
     const mediaType = numMedia > 0 ? (req.body.MediaContentType0 || "") : null;
-    const respuesta = await procesarMensaje(body, mediaUrl, mediaType);
+    const respuesta = await procesarMensaje(body, mediaUrl, mediaType, "whatsapp");
     await enviarWhatsApp(from, to, respuesta);
   } catch(err) {
     console.error("Error webhook:", err);
