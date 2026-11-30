@@ -545,6 +545,21 @@ main{background:var(--paper);display:flex;flex-direction:column;overflow:hidden}
   .mnav.on .mnav-ic{ transform:translateY(-1px); }
   .mnav-more{ position:relative; }
 }
+
+/* ── MOVIMIENTOS CON FECHA FUTURA ──────────────────────────────────────────
+   Cargados pero todavía no cobrados ni pagados. No suman a la caja de hoy.
+   Se ven en rojo hasta el día de su fecha; después quedan como cualquier otro. */
+.data-table tr.mov-futuro td{background:rgba(220,38,38,.045);color:#b91c1c}
+.data-table tr.mov-futuro td:first-child{box-shadow:inset 3px 0 0 #dc2626;font-weight:700}
+.data-table tr.mov-futuro .pos,.data-table tr.mov-futuro .neg{color:#dc2626;font-style:italic}
+.d3-tx-table tr.mov-futuro td{background:rgba(220,38,38,.05)!important;color:#b91c1c}
+.d3-tx-table tr.mov-futuro td:first-child{border-left:3px solid #dc2626!important}
+.pill-futuro{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;
+  background:#dc2626;color:#fff;font-size:9px;font-weight:700;letter-spacing:.04em;
+  vertical-align:middle;text-transform:uppercase;font-family:'Archivo',sans-serif}
+@media (prefers-color-scheme: dark){
+  .data-table tr.mov-futuro td,.d3-tx-table tr.mov-futuro td{color:#fca5a5}
+}
 </style>
 </head>
 <body>
@@ -1209,7 +1224,7 @@ function renderDashboard(area) {
             const esIngreso = t.ingreso > 0;
             const rowBg = esIngreso ? 'rgba(26,122,74,.04)' : 'rgba(192,57,43,.03)';
             const borderL = esIngreso ? '3px solid rgba(26,122,74,.3)' : '3px solid rgba(192,57,43,.2)';
-            return `<tr style="background:${rowBg}">
+            return `<tr class="${esFuturo(t)?'mov-futuro':''}" style="background:${rowBg}">
               <td style="font-family:'JetBrains Mono',monospace;color:var(--muted2);white-space:nowrap;font-size:11px;border-left:${borderL};padding-left:10px">${t.fecha}</td>
               <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">${t.detalle||t.concepto}</td>
               <td><span class="d3-tag ${esIngreso?'green':''}">${t.concepto}</span></td>
@@ -1292,6 +1307,12 @@ async function capturarPatrimonio(){
   cargarPatrimonio();
 }
 
+// Un movimiento con fecha posterior a hoy todavía no pasó por el banco.
+// El servidor ya lo marca; se recalcula igual para que el tablero no dependa
+// de que el server esté actualizado.
+const HOY_ISO = new Date().toISOString().slice(0, 10);
+const esFuturo = t => (t && t.futuro !== undefined) ? !!t.futuro : String((t && t.fecha) || '') > HOY_ISO;
+
 function renderMovimientos(area) {
   const txs = data.transacciones.slice(0, 50);
   area.innerHTML = `
@@ -1300,8 +1321,8 @@ function renderMovimientos(area) {
       ${txs.length ? `<table class="data-table">
         <thead><tr><th>Fecha</th><th>Concepto</th><th>Detalle</th><th>Proveedor</th><th>Egreso</th><th>Ingreso</th></tr></thead>
         <tbody>
-          ${txs.map(t => `<tr>
-            <td>${t.fecha||'—'}</td>
+          ${txs.map(t => `<tr class="${esFuturo(t)?'mov-futuro':''}">
+            <td>${t.fecha||'—'}${esFuturo(t)?' <span class="pill-futuro">pendiente</span>':''}</td>
             <td><span class="tag red">${t.concepto||'—'}</span></td>
             <td>${t.detalle||'—'}</td>
             <td>${t.proveedor||'—'}</td>
