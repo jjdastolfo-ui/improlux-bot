@@ -75,6 +75,10 @@ const chequear = (t, c, d) => (c ? ok : mal).push(t + (c ? "" : "  ← " + d));
   chequear("llega la explicación completa de cuentas corrientes",
     I.includes("YA CALCULADOS") && A.includes("YA CALCULADOS"), "algún sistema quedó con la versión pobre");
 
+  chequear("el catálogo compartido no trae moneda de nadie",
+    !/DÓLARES|dólares|USD|BROU|KG CARNE/.test(prompt.ACCIONES_COMUNES),
+    "alguien metió moneda en el archivo compartido: eso contamina a los tres sistemas");
+
   console.log(ok.map(x => "  ✓ " + x).join("\n"));
   if (mal.length) { console.log("\n" + mal.map(x => "  ✗ " + x).join("\n")); process.exit(1); }
   console.log(`\n  ${ok.length}/${ok.length} pasaron.`);
