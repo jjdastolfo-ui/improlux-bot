@@ -1,3460 +1,1836 @@
-const express = require("express");
-const twilio = require("twilio");
-const Anthropic = require("@anthropic-ai/sdk");
-const Database = require("better-sqlite3");
-const PDFDocument = require("pdfkit");
-const path = require("path");
-const fs = require("fs");
+'use strict';
 
-// Cheques de terceros y eventos del campo. Si faltara alguno, el server tiene
-// que levantar igual, así que van envueltos.
-// Qué cuesta tener el bot andando. Sin medirlo no se puede decidir nada.
-let uso = null;
-try { uso = require("./uso.js"); }
-catch (e) { console.log("⚠️  uso.js no disponible:", e.message); }
-
-let cheques = null;
-try { cheques = require("./cheques.js"); }
-catch (e) { console.log("⚠️  cheques.js no disponible:", e.message); }
-
-let promptBot = null;
-try { promptBot = require("./prompt.js"); }
-catch (e) { console.log("⚠️  prompt.js no disponible:", e.message); }
-
-let rutasComunes = null;
-try { rutasComunes = require("./rutas.js"); }
-catch (e) { console.log("⚠️  rutas.js no disponible:", e.message); }
-
-let eventos = null;
-try { eventos = require("./eventos.js"); }
-catch (e) { console.log("⚠️  eventos.js no disponible:", e.message); }
+const express = require('express');
+const axios = require('axios');
+const FormData = require('form-data');
+const twilio = require('twilio');
+const Anthropic = require('@anthropic-ai/sdk');
+const cron = require('node-cron');
+const Database = require('better-sqlite3');
+const path = require('path');
+const { v4: uuidv4 } = require('uuid');
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
-
-// ── CONCEPTOS NO OPERATIVOS ──────────────────────────────────────────────────
-// Movimientos que afectan la caja pero NO son gasto del negocio: distribución
-// de resultado y movimientos de capital. Sumarlos al gasto infla el costo del
-// ejercicio y distorsiona la comparación contra el presupuesto.
-const NO_OPERATIVOS = ['DIVIDENDOS', 'RETIRO SOCIOS', 'RETIRO DE SOCIOS',
-                       'APORTE SOCIOS', 'APORTE DE SOCIOS', 'DISTRIBUCION UTILIDADES'];
-const SQL_NO_OPERATIVOS = NO_OPERATIVOS.map(c => `'${c}'`).join(',');
-// Para usar en un WHERE: excluye los conceptos no operativos.
-const FILTRO_OPERATIVO = `upper(COALESCE(concepto,'')) NOT IN (${SQL_NO_OPERATIVOS})`;
-
-// ── CORS ──────────────────────────────────────────────────────────────────────
-app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  if (req.method === "OPTIONS") return res.sendStatus(200);
-  next();
-});
-
-// ── CONFIGURACIÓN ─────────────────────────────────────────────────────────────
-const NUMERO_ADMIN = process.env.NUMERO_ADMIN || "";
-
-const CATEGORIAS = [
-  "ALQUILER","ALQUILER ESTRUCTURA","ALIMENTACION RECRIA","ALIMENTACION CRIA",
-  "TERMINACION","INSUMOS VETERINARIOS","TRABAJOS VETERINARIOS",
-  "COMBUSTIBLE CAMPO","COMBUSTIBLE VIATICOS","SUELDO JORNAL","SUELDO ENCARGADO","SUELDO ADM",
-  "VERDEOS Y PASTURAS","ESTRUCTURA GANADERA","MANTENIMIENTO CAMPO",
-  "MANTENIMIENTO MAQUINARIA","GASTOS VENTAS GANADERAS","INVERSION MAQUINARIA",
-  "COMPRA GANADO","COMPRA HERRAMIENTAS","BPS","GASTOS ADM","PROVISTA",
-  "VEHICULOS","TELEFONO","INTERESES","GASTO BANCARIO","AMORTIZACION MAQUINARIA","OTROS"
-];
-
-const DB_PATH = process.env.DB_PATH || "./improlux.db";
-const DB_DIR = path.dirname(DB_PATH);
-if (!fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true });
+// ─── BASE DE DATOS PERSISTENTE ───────────────────────────────────────────────
+const DB_PATH = process.env.DB_PATH || path.join('/data', 'joni.db');
 const db = new Database(DB_PATH);
 
-// ── BASE DE DATOS ─────────────────────────────────────────────────────────────
 db.exec(`
-  CREATE TABLE IF NOT EXISTS transacciones (
+  CREATE TABLE IF NOT EXISTS notas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha TEXT NOT NULL,
-    concepto TEXT NOT NULL,
-    detalle TEXT,
-    ingreso REAL DEFAULT 0,
-    egreso REAL DEFAULT 0,
-    proveedor TEXT,
-    es_cc INTEGER DEFAULT 0,
-    tc REAL,
-    fuente TEXT DEFAULT 'whatsapp',
-    created_at TEXT DEFAULT (datetime('now'))
+    contenido TEXT NOT NULL,
+    categoria TEXT DEFAULT 'GENERAL',
+    recordar_en TEXT,
+    creada TEXT DEFAULT (datetime('now')),
+    completada INTEGER DEFAULT 0
   );
 
-  CREATE TABLE IF NOT EXISTS cuentas_corrientes (
+  CREATE TABLE IF NOT EXISTS recordatorios (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    proveedor TEXT NOT NULL UNIQUE,
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS cheques (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha_emision TEXT NOT NULL,
-    fecha_cobro TEXT,
-    tipo TEXT NOT NULL,
-    proveedor TEXT,
-    monto REAL NOT NULL,
-    estado TEXT DEFAULT 'PENDIENTE',
-    banco TEXT DEFAULT 'BROU',
-    concepto TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS inversores (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    inversor TEXT NOT NULL,
-    fecha_ingreso TEXT NOT NULL,
-    capital REAL NOT NULL,
-    tasa REAL NOT NULL,
-    fecha_vencimiento TEXT,
-    deuda_actual REAL,
-    estado TEXT DEFAULT 'ACTIVO',
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS inversor_pagos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    inversor_id INTEGER NOT NULL,
-    fecha TEXT NOT NULL,
-    monto REAL NOT NULL,
-    aplicado_interes REAL DEFAULT 0,
-    aplicado_capital REAL DEFAULT 0,
-    transaccion_ids TEXT,
-    cierra INTEGER DEFAULT 0,
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS sesiones (
-    usuario TEXT PRIMARY KEY,
-    historial TEXT DEFAULT '[]',
-    updated_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS cc_movimientos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha TEXT NOT NULL,
-    proveedor TEXT NOT NULL,
-    monto REAL NOT NULL,
-    medio TEXT DEFAULT 'EFECTIVO',
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS presupuestos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ciclo TEXT NOT NULL,
-    concepto TEXT NOT NULL,
-    monto_anual REAL NOT NULL,
-    created_at TEXT DEFAULT (datetime('now')),
-    UNIQUE(ciclo, concepto)
-  );
-
-  CREATE TABLE IF NOT EXISTS bienes_muebles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL,
-    categoria TEXT,
-    valor_compra REAL NOT NULL,
-    fecha_compra TEXT NOT NULL,
-    vida_util_anios REAL NOT NULL DEFAULT 10,
-    valor_residual REAL DEFAULT 0,
-    notas TEXT,
-    activo INTEGER DEFAULT 1,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS amortizaciones (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bien_id INTEGER NOT NULL,
-    ciclo TEXT NOT NULL,
-    monto REAL NOT NULL,
-    transaccion_id INTEGER,
-    fecha TEXT,
-    created_at TEXT DEFAULT (datetime('now')),
-    UNIQUE(bien_id, ciclo)
-  );
-
-  CREATE TABLE IF NOT EXISTS stock_ganadero (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    campo TEXT DEFAULT 'LA AMISTAD',
-    categoria TEXT NOT NULL,
-    cantidad REAL DEFAULT 0,
-    valor_cabeza REAL DEFAULT 0,
-    orden INTEGER DEFAULT 0,
-    origen TEXT DEFAULT 'manual',
-    notas TEXT,
-    updated_at TEXT DEFAULT (datetime('now')),
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS dividendos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha TEXT NOT NULL,
-    socio TEXT NOT NULL,
-    monto REAL NOT NULL,
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS lotes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL UNIQUE,
-    hectareas REAL,
-    ha_sembrables REAL,
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS laboreos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    lote TEXT NOT NULL,
-    tipo TEXT NOT NULL,
-    descripcion TEXT,
-    ciclo TEXT NOT NULL,
-    estado TEXT DEFAULT 'PLANIFICADO',
-    fecha_ejecucion TEXT,
-    total_presupuestado REAL DEFAULT 0,
-    total_ejecutado REAL DEFAULT 0,
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS laboreo_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    laboreo_id INTEGER NOT NULL,
-    categoria TEXT NOT NULL,
-    descripcion TEXT NOT NULL,
-    cantidad REAL DEFAULT 0,
-    unidad TEXT DEFAULT 'ha',
-    precio_unitario REAL DEFAULT 0,
-    total REAL DEFAULT 0,
-    ejecutado INTEGER DEFAULT 0,
-    fecha_ejecucion TEXT,
-    notas_ejecucion TEXT,
-    FOREIGN KEY(laboreo_id) REFERENCES laboreos(id)
-  );
-
-  -- ===== ÓRDENES DE TRABAJO + STOCK (v4.3) =====
-  CREATE TABLE IF NOT EXISTS stock_productos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL UNIQUE,
-    categoria TEXT DEFAULT 'OTRO',      -- SEMILLA / FERTILIZANTE / AGROQUIMICO / OTRO
-    unidad TEXT DEFAULT 'kg',
-    cantidad REAL DEFAULT 0,            -- stock actual
-    precio_unitario REAL DEFAULT 0,     -- costo promedio ponderado (USD)
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS stock_movimientos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    producto_id INTEGER NOT NULL,
-    fecha TEXT NOT NULL,
-    tipo TEXT NOT NULL,                 -- ENTRADA / SALIDA / AJUSTE
-    cantidad REAL NOT NULL,
-    precio_unitario REAL DEFAULT 0,
-    orden_id INTEGER,                   -- si la salida viene de ejecutar una orden
-    notas TEXT,
-    created_at TEXT DEFAULT (datetime('now')),
-    FOREIGN KEY(producto_id) REFERENCES stock_productos(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS ordenes_trabajo (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    numero INTEGER NOT NULL,            -- correlativo dentro del año
-    anio INTEGER NOT NULL,
-    lote TEXT,
-    titulo TEXT,
-    ciclo TEXT,
-    hectareas REAL DEFAULT 0,           -- ha a trabajar (default: ha sembrables del lote)
-    estado TEXT DEFAULT 'PLANIFICADA',  -- PLANIFICADA / EN_EJECUCION / EJECUTADA
-    notas TEXT,
-    total_planificado REAL DEFAULT 0,
-    total_ejecutado REAL DEFAULT 0,
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS orden_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    orden_id INTEGER NOT NULL,
-    tipo TEXT DEFAULT 'INSUMO',         -- INSUMO (linkea stock) / SERVICIO (mano de obra)
-    etapa TEXT DEFAULT 'GENERAL',       -- etapa libre: PRE-EMERGENCIA / SIEMBRA / POST-EMERGENCIA / COSECHA / APLICACION / LABOREO / etc
-    producto_id INTEGER,               -- solo INSUMO: link a stock_productos
-    descripcion TEXT NOT NULL,
-    dosis REAL DEFAULT 0,              -- dosis por hectárea (opcional); cantidad = dosis × hectareas
-    cantidad REAL DEFAULT 0,            -- cantidad planificada
-    unidad TEXT DEFAULT 'kg',
-    precio_unitario REAL DEFAULT 0,
-    total REAL DEFAULT 0,              -- planificado = cantidad × precio_unitario
-    ejecutado INTEGER DEFAULT 0,
-    cantidad_ejecutada REAL DEFAULT 0,
-    total_ejecutado REAL DEFAULT 0,
-    fecha_ejecucion TEXT,
-    notas TEXT,
-    FOREIGN KEY(orden_id) REFERENCES ordenes_trabajo(id),
-    FOREIGN KEY(producto_id) REFERENCES stock_productos(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS orden_cambios (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    orden_id INTEGER NOT NULL,
-    fecha TEXT NOT NULL,
+    numero TEXT NOT NULL,
     texto TEXT NOT NULL,
-    created_at TEXT DEFAULT (datetime('now')),
-    FOREIGN KEY(orden_id) REFERENCES ordenes_trabajo(id)
+    fecha_hora TEXT NOT NULL,
+    enviado INTEGER DEFAULT 0,
+    creado TEXT DEFAULT (datetime('now'))
   );
 `);
 
-// Inicializar proveedores conocidos si no existen
-const proveedoresIniciales = [
-  { proveedor: 'AMAKAIK', notas: 'Compra de ganado' },
-  { proveedor: 'MERCADO RURAL', notas: 'Insumos varios - cuenta corriente' },
-  { proveedor: 'ZAMBRANO INSUMOS', notas: 'Insumos veterinarios y campo' },
-  { proveedor: 'ZAMBRANO Y CIA', notas: 'Insumos veterinarios y campo' },
-  { proveedor: 'DIEGO PIOLI', notas: 'Cuenta corriente - pagos frecuentes' },
-  { proveedor: 'SELECTA SRL', notas: 'Servicios' },
-  { proveedor: 'INVITRO', notas: 'Servicios veterinarios / genética' },
-];
-const stmtProv = db.prepare('INSERT OR IGNORE INTO cuentas_corrientes (proveedor, notas) VALUES (?, ?)');
-proveedoresIniciales.forEach(p => stmtProv.run(p.proveedor, p.notas));
-// Inicializar lotes de La Amistad si no existen
-const lotesIniciales = [
-  { nombre: 'EUCALIPTUS', hectareas: 11.90, ha_sembrables: 11.90 },
-  { nombre: 'SAUZAL CHICO', hectareas: 5.51, ha_sembrables: 4.50 },
-  { nombre: 'SAUZAL GRANDE', hectareas: 4.99, ha_sembrables: 4.99 },
-  { nombre: 'BAÑADO', hectareas: 3.74, ha_sembrables: 0 },
-  { nombre: 'ZARZO', hectareas: 10.20, ha_sembrables: 0 },
-  { nombre: 'CORONILLAS', hectareas: 2.68, ha_sembrables: 2.00 },
-  { nombre: 'VALLE 3', hectareas: 4.00, ha_sembrables: 4.00 },
-  { nombre: 'VALLE 2', hectareas: 7.11, ha_sembrables: 5.10 },
-  { nombre: 'VALLE 1', hectareas: 9.00, ha_sembrables: 5.56 },
-  { nombre: 'TREPADA', hectareas: 8.34, ha_sembrables: 2.29 },
-  { nombre: 'CORRAL 1', hectareas: 0.70, ha_sembrables: 0.50 },
-  { nombre: 'CORRAL 2', hectareas: 1.00, ha_sembrables: 0.50 },
-  { nombre: 'CERRO', hectareas: 12.30, ha_sembrables: 2.00 },
-];
-const stmtLote = db.prepare('INSERT OR IGNORE INTO lotes (nombre, hectareas, ha_sembrables) VALUES (?,?,?)');
-lotesIniciales.forEach(l => stmtLote.run(l.nombre, l.hectareas, l.ha_sembrables));
+console.log(`💾 DB conectada: ${DB_PATH}`);
 
-// ── MIGRACIONES ─────────────────────────────────────────────────────────────
-try { db.exec(`ALTER TABLE laboreo_items ADD COLUMN ejecutado INTEGER DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE laboreo_items ADD COLUMN fecha_ejecucion TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE laboreo_items ADD COLUMN notas_ejecucion TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE laboreos ADD COLUMN total_ejecutado REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE orden_items ADD COLUMN etapa TEXT DEFAULT 'GENERAL'`); } catch(e) {}
-try { db.exec(`ALTER TABLE ordenes_trabajo ADD COLUMN hectareas REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE ordenes_trabajo ADD COLUMN lotes TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE orden_items ADD COLUMN dosis REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE bienes_muebles ADD COLUMN fecha_baja TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE bienes_muebles ADD COLUMN valor_venta REAL`); } catch(e) {}
-try { db.exec(`ALTER TABLE stock_ganadero ADD COLUMN registro TEXT DEFAULT 'GENERAL'`); } catch(e) {}
-try { db.exec(`ALTER TABLE stock_ganadero ADD COLUMN kg_estimado REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE stock_ganadero ADD COLUMN cantidad_venta REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`CREATE TABLE IF NOT EXISTS diario_campo (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  campo TEXT DEFAULT 'LA AMISTAD',
-  fecha TEXT NOT NULL,
-  tipo TEXT DEFAULT 'ACONTECIMIENTO',
-  mm REAL,
-  titulo TEXT,
-  detalle TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
-)`); } catch(e) {}
-// La cartera de cheques: columnas nuevas sobre la tabla cheques que ya existe.
-try { if (uso) uso.init(db); } catch (e) { console.log("⚠️  uso.init:", e.message); }
-try { if (cheques) cheques.init(db); } catch (e) { console.log("⚠️  cheques.init:", e.message); }
-// Índices del diario, y la tabla por si alguna base todavía no la tiene.
-try { if (eventos) eventos.init(db, "LA AMISTAD"); } catch (e) { console.log("⚠️  eventos.init:", e.message); }
-try { db.exec(`CREATE TABLE IF NOT EXISTS tareas_campo (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  campo TEXT,
-  texto TEXT NOT NULL,
-  estado TEXT DEFAULT 'PENDIENTE',
-  origen TEXT DEFAULT 'web',
-  created_at TEXT DEFAULT (datetime('now')),
-  done_at TEXT
-)`); } catch(e) {}
-try { db.exec(`CREATE TABLE IF NOT EXISTS proyeccion_ajustes (
-  mes TEXT PRIMARY KEY,
-  egreso_estimado REAL,
-  ingreso_estimado REAL,
-  notas TEXT,
-  updated_at TEXT DEFAULT (datetime('now'))
-)`); } catch(e) {}
-try { db.exec(`ALTER TABLE lotes ADD COLUMN poligono TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE inversores ADD COLUMN deuda_actual REAL`); } catch(e) {}
-try { db.exec(`ALTER TABLE inversores ADD COLUMN fecha_vencimiento TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE inversores ADD COLUMN notas TEXT`); } catch(e) {}
-try { db.exec(`ALTER TABLE patrimonio_snapshots ADD COLUMN fondo REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE patrimonio_snapshots ADD COLUMN deuda_cheques REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE patrimonio_snapshots ADD COLUMN deuda_cc REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE patrimonio_snapshots ADD COLUMN deuda_inversores REAL DEFAULT 0`); } catch(e) {}
-try { db.exec(`ALTER TABLE stock_productos ADD COLUMN rubro TEXT DEFAULT 'AGRICOLA'`); } catch(e) {}
-// Qué implanta la orden. Lo lee ADE para saber si el costo se amortiza (pastura,
-// 5 años) o va todo al año (verdeo, fertilización, control). Vacío = no implanta.
-try { db.exec(`ALTER TABLE ordenes_trabajo ADD COLUMN tipo_implantacion TEXT`); } catch(e) {}
-try { db.exec(`CREATE TABLE IF NOT EXISTS config (clave TEXT PRIMARY KEY, valor TEXT, updated_at TEXT DEFAULT (datetime('now')))`); } catch(e) {}
-try { db.exec(`CREATE TABLE IF NOT EXISTS patrimonio_snapshots (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ciclo TEXT,
-  fecha TEXT,
-  caja REAL DEFAULT 0,
-  ganado REAL DEFAULT 0,
-  bienes REAL DEFAULT 0,
-  stock REAL DEFAULT 0,
-  total REAL DEFAULT 0,
-  notas TEXT,
-  created_at TEXT DEFAULT (datetime('now')),
-  UNIQUE(ciclo)
-)`); } catch(e) {}
-try { db.exec(`UPDATE laboreo_items SET ejecutado=0 WHERE ejecutado IS NULL`); } catch(e) {}
-// ── BASE DE CAMPO (multi-campo): lo físico se etiqueta por campo ───────────────
-try { db.exec(`CREATE TABLE IF NOT EXISTS campos (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  nombre TEXT NOT NULL UNIQUE,
-  activo INTEGER DEFAULT 1,
-  orden INTEGER DEFAULT 0,
-  created_at TEXT DEFAULT (datetime('now'))
-)`); } catch(e) {}
-try { db.exec(`INSERT OR IGNORE INTO campos (nombre, orden) VALUES ('LA AMISTAD', 0)`); } catch(e) {}
-try { db.exec(`ALTER TABLE lotes ADD COLUMN campo TEXT DEFAULT 'LA AMISTAD'`); } catch(e) {}
-try { db.exec(`ALTER TABLE ordenes_trabajo ADD COLUMN campo TEXT DEFAULT 'LA AMISTAD'`); } catch(e) {}
-try { db.exec(`ALTER TABLE stock_productos ADD COLUMN campo TEXT DEFAULT 'LA AMISTAD'`); } catch(e) {}
-try { db.exec(`ALTER TABLE bienes_muebles ADD COLUMN campo TEXT DEFAULT 'LA AMISTAD'`); } catch(e) {}
-// Rellenar los registros viejos (por si la columna quedó en NULL)
-try { db.exec(`UPDATE lotes SET campo='LA AMISTAD' WHERE campo IS NULL OR campo=''`); } catch(e) {}
-try { db.exec(`UPDATE ordenes_trabajo SET campo='LA AMISTAD' WHERE campo IS NULL OR campo=''`); } catch(e) {}
-try { db.exec(`UPDATE stock_productos SET campo='LA AMISTAD' WHERE campo IS NULL OR campo=''`); } catch(e) {}
-try { db.exec(`UPDATE bienes_muebles SET campo='LA AMISTAD' WHERE campo IS NULL OR campo=''`); } catch(e) {}
-try { db.exec(`UPDATE stock_ganadero SET campo='LA AMISTAD' WHERE campo IS NULL OR campo=''`); } catch(e) {}
-console.log('Migraciones aplicadas');
-
+// ─── CLIENTES ────────────────────────────────────────────────────────────────
+const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
-const anthropic = new Anthropic();
-const TWILIO_NUMBER = process.env.TWILIO_NUMBER || "";
-const PUBLIC_URL = (process.env.PUBLIC_URL || "").replace(/\/$/, "");
-const ADE_URL = (process.env.ADE_URL || "https://angus-del-este-production.up.railway.app").replace(/\/$/, "");
 
-// ── TIPO DE CAMBIO ────────────────────────────────────────────────────────────
-let tcCache = { valor: null, fecha: null };
+// ─── MEMORIA DE CONVERSACIÓN (por número de WhatsApp) ────────────────────────
+const conversaciones = new Map();
 
-// Varias fuentes: si una se cae, el bot no puede quedarse sin cotización y
-// pedirle al usuario que convierta a mano. Se prueban en orden.
-const FUENTES_TC = [
-  { nombre: "er-api", url: "https://open.er-api.com/v6/latest/USD",
-    leer: d => d?.rates?.UYU },
-  { nombre: "frankfurter", url: "https://api.frankfurter.app/latest?from=USD&to=UYU",
-    leer: d => d?.rates?.UYU },
-  { nombre: "exchangerate", url: "https://api.exchangerate-api.com/v4/latest/USD",
-    leer: d => d?.rates?.UYU }
+function getHistorial(numero) {
+  if (!conversaciones.has(numero)) conversaciones.set(numero, []);
+  return conversaciones.get(numero);
+}
+
+function agregarMensaje(numero, role, content) {
+  const historial = getHistorial(numero);
+  historial.push({ role, content });
+  // Mantener últimos 20 mensajes
+  if (historial.length > 20) historial.splice(0, historial.length - 20);
+}
+
+// ─── TOOLS DEFINIDAS PARA CLAUDE ─────────────────────────────────────────────
+const tools = [
+  {
+    name: "send_whatsapp",
+    description: "Envía un mensaje de WhatsApp a un contacto guardado",
+    input_schema: {
+      type: "object",
+      properties: {
+        numero: { type: "string", description: "Número en formato +598XXXXXXXX o +54XXXXXXXXXX" },
+        mensaje: { type: "string", description: "Texto del mensaje a enviar" }
+      },
+      required: ["numero", "mensaje"]
+    }
+  },
+  {
+    name: "consultar_improlux",
+    description: "Consulta datos del sistema Improlux/ADE. Tipo: 'resumen' (flujo del mes), 'cuentas' (saldos proveedores CC), 'transacciones' (movimientos), 'cheques', 'inversores'",
+    input_schema: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["resumen", "cuentas", "transacciones", "cheques", "inversores", "tc"], description: "Qué consultar" },
+        limite: { type: "number", description: "Límite de registros para transacciones" }
+      },
+      required: ["tipo"]
+    }
+  },
+  {
+    name: "registrar_improlux",
+    description: "Registra un movimiento en Improlux/ADE enviando texto en lenguaje natural al webhook interno. Ejemplos: 'egreso $500 combustible campo', 'ingreso $2000 venta terneros'",
+    input_schema: {
+      type: "object",
+      properties: {
+        texto: { type: "string", description: "Texto en lenguaje natural describiendo el movimiento, igual que lo mandarías por WhatsApp a Improlux" }
+      },
+      required: ["texto"]
+    }
+  },
+  {
+    name: "casafin",
+    description: "Sistema de gastos del hogar (CasaFin). Usá esta tool para CUALQUIER consulta o registro de gastos/ingresos familiares. Enviá el mensaje en lenguaje natural exactamente como lo diría el usuario. Ejemplos de consulta: 'resumen del mes', 'cuánto gasté esta semana', 'últimos 10 gastos', 'gastos de supermercado de diciembre', 'cómo van los presupuestos'. Ejemplos de registro: 'gasté $850 en supermercado', 'pagué $5000 de luz', 'ingresé $20000 de alquiler', 'gasté 50 dólares en ropa'.",
+    input_schema: {
+      type: "object",
+      properties: {
+        texto: { type: "string", description: "Mensaje en lenguaje natural para CasaFin — puede ser una consulta o un registro" }
+      },
+      required: ["texto"]
+    }
+  },
+  {
+    name: "consultar_igu",
+    description: "Consulta el Índice Ganadero Uruguayo (IGU): valor actual, histórico, sub-índices",
+    input_schema: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["actual", "historico", "categorias", "auditoria"], description: "Tipo de consulta" }
+      },
+      required: ["tipo"]
+    }
+  },
+  {
+    name: "consultar_ganadero",
+    description: "Consulta el sistema ganadero pedigree Angus. La Posta y Angus del Este son dos establecimientos con el mismo sistema. Tipo: 'resumen' (stock general), 'animales' (lista con filtros), 'ecografias' (preñez), 'pesadas', 'servicios', 'sanidad', 'alertas', 'campos' (lista todos los campos)",
+    input_schema: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["resumen", "animales", "ecografias", "pesadas", "servicios", "sanidad", "alertas", "campos", "costos"], description: "Qué consultar" },
+        campo: { type: "string", enum: ["angus_del_este", "la_posta"], description: "Establecimiento a consultar. Ambos son campos pedigree Angus. 'la_posta' o 'angus_del_este'" },
+        categoria: { type: "string", description: "Filtrar animales por categoría: VACA, VAQUILLONA, TERNERO, TORO, NOVILLO" },
+        estado: { type: "string", description: "Estado del animal: ACTIVO, VENDIDO, MUERTO" },
+        limite: { type: "number", description: "Límite de registros" }
+      },
+      required: ["tipo"]
+    }
+  },
+  {
+    name: "registrar_ganadero",
+    description: "Registra eventos o datos en el sistema ganadero enviando texto en lenguaje natural al webhook interno",
+    input_schema: {
+      type: "object",
+      properties: {
+        campo: { type: "string", enum: ["angus_del_este", "la_posta"], description: "Establecimiento donde registrar" },
+        texto: { type: "string", description: "Texto en lenguaje natural describiendo el evento, ej: 'la vaca RP123 parió hoy un ternero macho'" }
+      },
+      required: ["campo", "texto"]
+    }
+  },
+  {
+    name: "buscar_clima",
+    description: "Consulta el clima actual y forecast para una ubicación",
+    input_schema: {
+      type: "object",
+      properties: {
+        lugar: { type: "string", description: "Ciudad o región, ej: Cerro Largo, Treinta y Tres, Montevideo" },
+        dias: { type: "number", description: "Días de forecast, máximo 7" }
+      },
+      required: ["lugar"]
+    }
+  },
+  {
+    name: "buscar_web",
+    description: "Busca información actualizada en internet: noticias, precios, datos de mercado",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Búsqueda a realizar" }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    name: "consultar_videla",
+    description: "Consulta el sistema financiero Videla — gastos, ingresos, saldo en kg carne, valor kg carne (INMAG). Tipo: 'resumen' (mes actual), 'transacciones' (movimientos), 'mag' (valor kg carne), 'cuentas' (proveedores CC), 'cheques'",
+    input_schema: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["resumen", "transacciones", "mag", "cuentas", "cheques"], description: "Qué consultar" },
+        limite: { type: "number", description: "Límite de registros para transacciones" }
+      },
+      required: ["tipo"]
+    }
+  },
+  {
+    name: "registrar_videla",
+    description: "Registra un gasto o movimiento en el sistema financiero Videla enviando texto en lenguaje natural",
+    input_schema: {
+      type: "object",
+      properties: {
+        texto: { type: "string", description: "Texto en lenguaje natural, ej: 'egreso 500 kg ración proveedor Zambrano'" }
+      },
+      required: ["texto"]
+    }
+  },
+  {
+    name: "buscar_archivo",
+    description: "Busca archivos en Google Drive por nombre o contenido",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Texto a buscar, ej: 'fideicomiso', 'contrato Agrocapital', 'planilla Videla'" },
+        tipo: { type: "string", description: "Filtrar por tipo: 'pdf', 'doc', 'sheet', 'todos'", default: "todos" }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    name: "leer_archivo",
+    description: "Lee el contenido de un archivo de Google Drive",
+    input_schema: {
+      type: "object",
+      properties: {
+        file_id: { type: "string", description: "ID del archivo obtenido de buscar_archivo" },
+        nombre: { type: "string", description: "Nombre del archivo para referencia" }
+      },
+      required: ["file_id"]
+    }
+  },
+  {
+    name: "buscar_contacto",
+    description: "Busca un contacto en Google Contacts por nombre. Devuelve mail y teléfono si los tiene.",
+    input_schema: {
+      type: "object",
+      properties: {
+        nombre: { type: "string", description: "Nombre o parte del nombre a buscar, ej: 'Eduardo', 'Roberto', 'veterinario'" }
+      },
+      required: ["nombre"]
+    }
+  },
+  {
+    name: "leer_mails",
+    description: "Lee los mails recientes de Gmail. Puede filtrar por no leídos, remitente, o buscar por texto",
+    input_schema: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["no_leidos", "recientes", "buscar"], description: "Tipo de consulta" },
+        query: { type: "string", description: "Texto a buscar si tipo=buscar, ej: 'IGU', 'escribano', 'factura'" },
+        limite: { type: "number", description: "Cantidad de mails, default 5" }
+      },
+      required: ["tipo"]
+    }
+  },
+  {
+    name: "enviar_mail",
+    description: "Envía un mail desde el Gmail personal de Joni",
+    input_schema: {
+      type: "object",
+      properties: {
+        para: { type: "string", description: "Email del destinatario" },
+        asunto: { type: "string", description: "Asunto del mail" },
+        cuerpo: { type: "string", description: "Cuerpo del mail en texto plano" },
+        cc: { type: "string", description: "Email en copia si aplica" }
+      },
+      required: ["para", "asunto", "cuerpo"]
+    }
+  },
+  {
+    name: "responder_mail",
+    description: "Responde un mail existente",
+    input_schema: {
+      type: "object",
+      properties: {
+        mail_id: { type: "string", description: "ID del mail a responder" },
+        cuerpo: { type: "string", description: "Texto de la respuesta" }
+      },
+      required: ["mail_id", "cuerpo"]
+    }
+  },
+  {
+    name: "ver_agenda",
+    description: "Ve los eventos del calendario de Google. Puede consultar hoy, esta semana, o un rango específico",
+    input_schema: {
+      type: "object",
+      properties: {
+        periodo: { type: "string", enum: ["hoy", "manana", "semana", "mes"], description: "Período a consultar" }
+      },
+      required: ["periodo"]
+    }
+  },
+  {
+    name: "crear_evento",
+    description: "Crea un evento en iCloud Calendar (aparece directamente en el iPhone de Joni). Soporta eventos únicos, múltiples fechas y recurrentes.",
+    input_schema: {
+      type: "object",
+      properties: {
+        titulo: { type: "string", description: "Título del evento" },
+        fecha: { type: "string", description: "Fecha en formato YYYY-MM-DD" },
+        hora_inicio: { type: "string", description: "Hora inicio HH:MM" },
+        hora_fin: { type: "string", description: "Hora fin HH:MM, default 1 hora después" },
+        descripcion: { type: "string", description: "Descripción opcional" },
+        lugar: { type: "string", description: "Lugar opcional" },
+        recurrencia: { type: "string", description: "Regla de recurrencia RRULE. Ej: 'RRULE:FREQ=WEEKLY;BYDAY=TH;UNTIL=20260731T235959Z'" },
+        fechas_multiples: { type: "array", items: { type: "string" }, description: "Lista de fechas YYYY-MM-DD para crear múltiples eventos individuales de una vez" }
+      },
+      required: ["titulo", "fecha", "hora_inicio"]
+    }
+  },
+  {
+    name: "crear_recordatorio",
+    description: "Agenda un recordatorio para enviarte por WhatsApp en una fecha y hora específica. Ej: 'recordame mañana a las 9 llamar a Roberto'",
+    input_schema: {
+      type: "object",
+      properties: {
+        texto: { type: "string", description: "Texto del recordatorio" },
+        fecha_hora: { type: "string", description: "Fecha y hora en formato YYYY-MM-DD HH:MM, usando zona horaria Uruguay/Argentina" }
+      },
+      required: ["texto", "fecha_hora"]
+    }
+  },
+  {
+    name: "guardar_nota",
+    description: "Guarda una idea, nota o recordatorio en la base de datos del agente",
+    input_schema: {
+      type: "object",
+      properties: {
+        contenido: { type: "string", description: "Texto de la nota o idea" },
+        categoria: { type: "string", description: "Ej: IDEA, PENDIENTE, RECORDATORIO, CAMPO, FINANCIERO" },
+        recordar_en: { type: "string", description: "Fecha y hora para recordar, formato YYYY-MM-DD HH:MM" }
+      },
+      required: ["contenido"]
+    }
+  },
+  {
+    name: "listar_notas",
+    description: "Lista las notas e ideas guardadas, con filtro opcional por categoría",
+    input_schema: {
+      type: "object",
+      properties: {
+        categoria: { type: "string", description: "Filtrar por categoría" },
+        limite: { type: "number", description: "Cantidad máxima a retornar" }
+      }
+    }
+  }
 ];
 
-async function getTipoCambio() {
-  const ahora = new Date();
-  if (tcCache.valor && tcCache.fecha && (ahora - tcCache.fecha) < 60 * 60 * 1000) {
-    return tcCache.valor;
-  }
-
-  for (const f of FUENTES_TC) {
-    try {
-      const ctrl = new AbortController();
-      const corte = setTimeout(() => ctrl.abort(), 6000);
-      const resp = await fetch(f.url, { signal: ctrl.signal });
-      clearTimeout(corte);
-      if (!resp.ok) continue;
-      const valor = f.leer(await resp.json());
-      // Un valor fuera de rango delata que la fuente devolvió otra cosa.
-      if (valor && valor > 20 && valor < 200) {
-        tcCache = { valor, fecha: ahora, fuente: f.nombre };
-        // Queda guardado por si después se caen todas.
-        try {
-          db.prepare(`INSERT INTO config (clave, valor) VALUES ('tc_ultimo', ?)
-            ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor`)
-            .run(JSON.stringify({ valor, fecha: ahora.toISOString(), fuente: f.nombre }));
-        } catch (e) {}
-        console.log(`TC ${f.nombre}: $${valor.toFixed(2)} UYU/USD`);
-        return valor;
-      }
-    } catch (e) {
-      console.warn(`TC ${f.nombre} falló: ${e.message}`);
-    }
-  }
-
-  // Todas fallaron: mejor el último valor conocido que nada. Una cotización de
-  // ayer se equivoca por centavos; no tenerla frena la carga entera.
-  if (tcCache.valor) {
-    console.warn("TC: uso el último en memoria");
-    return tcCache.valor;
-  }
-  try {
-    const g = db.prepare("SELECT valor FROM config WHERE clave='tc_ultimo'").get();
-    if (g) {
-      const d = JSON.parse(g.valor);
-      const dias = Math.round((ahora - new Date(d.fecha)) / 86400000);
-      console.warn(`TC: uso el guardado de hace ${dias} día(s)`);
-      tcCache = { valor: d.valor, fecha: ahora, fuente: `${d.fuente} (guardado)` };
-      return d.valor;
-    }
-  } catch (e) {}
-
-  console.error("TC: no pude obtenerlo de ninguna fuente");
-  return null;
-}
-
-// ── HELPERS DB ────────────────────────────────────────────────────────────────
-function getHistorial(usuario) {
-  const row = db.prepare("SELECT historial FROM sesiones WHERE usuario = ?").get(usuario);
-  return row ? JSON.parse(row.historial) : [];
-}
-
-function saveHistorial(usuario, historial) {
-  const reciente = historial.slice(-20);
-  db.prepare(`
-    INSERT INTO sesiones (usuario, historial, updated_at) VALUES (?, ?, datetime('now'))
-    ON CONFLICT(usuario) DO UPDATE SET historial = excluded.historial, updated_at = excluded.updated_at
-  `).run(usuario, JSON.stringify(reciente));
-}
-
-function fmt(n) {
-  return parseFloat(n).toLocaleString("es-UY", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function getSaldoProveedor(proveedor) {
-  // Compras = egresos registrados con ese proveedor (excluye pagos CC)
-  const compras = db.prepare(`
-    SELECT COALESCE(SUM(egreso), 0) as total
-    FROM transacciones
-    WHERE LOWER(proveedor) = LOWER(?)
-    AND concepto != 'PAGO CUENTA CORRIENTE'
-  `).get(proveedor);
-  // Pagos = lo registrado en cc_movimientos
-  const pagos = db.prepare(`
-    SELECT COALESCE(SUM(monto), 0) as total
-    FROM cc_movimientos
-    WHERE LOWER(proveedor) = LOWER(?)
-  `).get(proveedor);
-  return (compras.total || 0) - (pagos.total || 0);
-}
-
-function getDetalleCuentaCorriente(proveedor) {
-  const compras = db.prepare(`
-    SELECT fecha, concepto, detalle, egreso as monto, 'COMPRA' as tipo, created_at
-    FROM transacciones
-    WHERE LOWER(proveedor) = LOWER(?)
-    AND concepto != 'PAGO CUENTA CORRIENTE'
-    AND egreso > 0
-    ORDER BY fecha ASC, created_at ASC
-  `).all(proveedor);
-  const pagos = db.prepare(`
-    SELECT fecha, 'PAGO' as concepto, COALESCE(notas, medio) as detalle, monto, 'PAGO' as tipo, created_at
-    FROM cc_movimientos
-    WHERE LOWER(proveedor) = LOWER(?)
-    ORDER BY fecha ASC, created_at ASC
-  `).all(proveedor);
-  // Combinar y ordenar por fecha
-  const todos = [...compras.map(c => ({...c, signo: -1})), ...pagos.map(p => ({...p, signo: 1}))]
-    .sort((a,b) => a.fecha.localeCompare(b.fecha) || a.created_at.localeCompare(b.created_at));
-  // Calcular saldo acumulado
-  let saldoAcum = 0;
-  return todos.map(t => {
-    saldoAcum += t.tipo === 'COMPRA' ? t.monto : -t.monto;
-    return { ...t, saldo_acumulado: saldoAcum };
-  });
-}
-
-function getResumenCuentasCorrientes() {
-  const proveedores = db.prepare("SELECT * FROM cuentas_corrientes ORDER BY proveedor").all();
-  return proveedores.map(p => ({
-    ...p,
-    saldo: getSaldoProveedor(p.proveedor)
-  })).filter(p => p.saldo !== 0);
-}
-
-// Desglose por proveedor: compras, pagos y saldo, ya calculados.
-// Va al resumen del bot para que no tenga que armar SQL —los pagos viven en
-// cc_movimientos y armarlo mal era la fuente de errores.
-function getDetalleCuentasParaBot() {
-  const proveedores = db.prepare("SELECT proveedor FROM cuentas_corrientes ORDER BY proveedor").all();
-  return proveedores.map(p => {
-    const compras = db.prepare(`SELECT COALESCE(SUM(egreso),0) t FROM transacciones
-      WHERE LOWER(proveedor) = LOWER(?) AND concepto != 'PAGO CUENTA CORRIENTE'`).get(p.proveedor).t;
-    const pagos = db.prepare(`SELECT COALESCE(SUM(monto),0) t, COUNT(*) n, MAX(fecha) ult
-      FROM cc_movimientos WHERE LOWER(proveedor) = LOWER(?)`).get(p.proveedor);
-    return { proveedor: p.proveedor,
-      compras: Math.round(compras * 100) / 100,
-      pagos: Math.round(pagos.t * 100) / 100,
-      n_pagos: pagos.n, ultimo_pago: pagos.ult || null,
-      saldo: Math.round((compras - pagos.t) * 100) / 100 };
-  }).filter(x => x.compras || x.pagos);
-}
-
-function getUltimasTransacciones(limite = 10) {
-  return db.prepare("SELECT * FROM transacciones ORDER BY created_at DESC LIMIT ?").all(limite);
-}
-
-function getChequesPendientes() {
-  return db.prepare("SELECT * FROM cheques WHERE estado = 'PENDIENTE' ORDER BY fecha_cobro ASC").all();
-}
-
-function getInversoresActivos() {
-  return db.prepare("SELECT * FROM inversores WHERE estado = 'ACTIVO' ORDER BY inversor").all();
-}
-
-// ── CUÁNTO SE LE DEBE A UN INVERSOR ───────────────────────────────────────────
-// El interés corre sobre el saldo que queda, no sobre el capital original. Si
-// hubo devoluciones parciales, seguir cobrando interés sobre plata ya devuelta
-// es cobrarle de más al negocio. Así que la cuenta se hace por tramos: hasta
-// cada pago se acumula interés sobre lo que había, el pago cancela primero el
-// interés corrido y recién después capital, y desde ahí el interés sigue
-// corriendo sobre lo que quedó.
-//
-// Cuando no hay pagos parciales la cuenta da exactamente lo mismo que la
-// fórmula de siempre, así que todo lo que ya consultaba la deuda —el tablero,
-// el patrimonio, los vencimientos— sigue dando igual.
-
-function invTieneCol(tabla, col) {
-  try { return db.prepare(`PRAGMA table_info(${tabla})`).all().some(c => c.name === col); }
-  catch (e) { return false; }
-}
-
-function diasEntre(desde, hasta) {
-  return Math.max(0, Math.floor((new Date(hasta) - new Date(desde)) / 86400000));
-}
-
-/** Los pagos parciales de un inversor, en orden. Vacío si la tabla no existe todavía. */
-function pagosDeInversor(inversorId) {
-  try {
-    return db.prepare("SELECT * FROM inversor_pagos WHERE inversor_id = ? ORDER BY fecha ASC, id ASC").all(inversorId);
-  } catch (e) { return []; }
-}
-
-/** La cuenta completa: qué queda de capital, qué interés corrió, qué se devolvió. */
-function estadoInversor(inversor, hasta) {
-  const corte = hasta || new Date().toISOString().slice(0, 10);
-  const tasa = inversor.tasa || 0;
-  let capital = inversor.capital, interes = 0, desde = inversor.fecha_ingreso;
-  let devuelto = 0, devCapital = 0, devInteres = 0;
-  const pagos = pagosDeInversor(inversor.id);
-
-  for (const p of pagos) {
-    if (p.fecha > corte) break;
-    interes += capital * tasa * (diasEntre(desde, p.fecha) / 365);
-    desde = p.fecha;
-    let resto = p.monto;
-    const aInteres = Math.min(resto, interes); interes -= aInteres; resto -= aInteres;
-    const aCapital = Math.min(resto, capital); capital -= aCapital; resto -= aCapital;
-    devuelto += p.monto; devInteres += aInteres; devCapital += aCapital;
-  }
-  interes += capital * tasa * (diasEntre(desde, corte) / 365);
-
-  const r = n => Math.round(n * 100) / 100;
-  return {
-    capital_pendiente: r(capital), interes_corrido: r(interes), deuda: r(capital + interes),
-    devuelto: r(devuelto), devuelto_capital: r(devCapital), devuelto_interes: r(devInteres),
-    cantidad_pagos: pagos.length, saldado: r(capital + interes) <= 0.01
-  };
-}
-
-function calcularDeudaInversor(inversor) {
-  return estadoInversor(inversor).deuda;
-}
-
-/** Busca por #id o por nombre. Si hay homónimos, prefiere el que está activo. */
-function buscarInversor(ref) {
-  const s = String(ref == null ? "" : ref).trim().replace(/^#/, "");
-  if (!s) return null;
-  if (/^\d+$/.test(s)) return db.prepare("SELECT * FROM inversores WHERE id = ?").get(parseInt(s, 10));
-  return db.prepare("SELECT * FROM inversores WHERE LOWER(inversor) = LOWER(?) ORDER BY (estado = 'ACTIVO') DESC, id DESC").get(s);
-}
-
-/** Todo lo que este inversor movió en la caja: alta, devoluciones e intereses. */
-function movimientosInversor(nombre) {
-  return db.prepare("SELECT * FROM transacciones WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?) ORDER BY fecha ASC, id ASC").all(nombre);
-}
-
-/** Escribe un egreso de caja del inversor, con kg de carne si el sistema los lleva. */
-async function egresoInversor({ fecha, concepto, detalle, monto, proveedor, tc }) {
-  if (invTieneCol("transacciones", "egreso_kg") && typeof getPrecioReferencia === "function") {
-    const mag = await getPrecioReferencia(fecha);
-    const precio = mag && mag.precio ? mag.precio : null;
-    const kg = precio ? monto / precio : 0;
-    const r = db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, ingreso_kg, egreso_kg, precio_mag, semana_mag, proveedor, tc, fuente)
-      VALUES (?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, 'inversor')`)
-      .run(fecha, concepto, detalle, monto, kg, precio, mag ? mag.semana : null, proveedor, precio || 0);
-    return { id: r.lastInsertRowid, kg, precio };
-  }
-  const r = db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, proveedor, tc, fuente)
-    VALUES (?, ?, ?, 0, ?, ?, ?, 'inversor')`)
-    .run(fecha, concepto, detalle, monto, proveedor, tc || 0);
-  return { id: r.lastInsertRowid, kg: 0, precio: null };
-}
-
-// ── CICLO GANADERO (marzo a marzo) ────────────────────────────────────────────
-function parseCiclo(cicloStr, tipo = 'productivo') {
-  // Acepta "25/26", "2025/2026", "25-26", etc.
-  const match = String(cicloStr).match(/(\d{2,4})[\/\-](\d{2,4})/);
-  if (!match) return null;
-  let anioInicio = parseInt(match[1]);
-  let anioFin = parseInt(match[2]);
-  if (anioInicio < 100) anioInicio += 2000;
-  if (anioFin < 100) anioFin += 2000;
-  const contable = tipo === 'contable';
-  return {
-    ciclo: `${anioInicio % 100}/${anioFin % 100}`,
-    tipo: contable ? 'contable' : 'productivo',
-    mesInicio: contable ? 7 : 3,                 // contable: jul→jun · productivo: mar→feb
-    fecha_desde: contable ? `${anioInicio}-07-01` : `${anioInicio}-03-01`,
-    fecha_hasta: contable ? `${anioFin}-06-30` : `${anioFin}-02-29`,
-    label: `${anioInicio}/${anioFin}`
-  };
-}
-
-function getCicloActual(tipo = 'productivo') {
-  const hoy = new Date();
-  const mes = hoy.getMonth() + 1; // 1-12
-  const anio = hoy.getFullYear();
-  const mesInicio = tipo === 'contable' ? 7 : 3;
-  // Si estamos en el mes de inicio o después → ciclo es anio/anio+1; si no, anio-1/anio
-  if (mes >= mesInicio) {
-    return parseCiclo(`${anio}/${anio + 1}`, tipo);
-  } else {
-    return parseCiclo(`${anio - 1}/${anio}`, tipo);
-  }
-}
-
-function getInformeCiclo(cicloStr, tipo = 'productivo') {
-  const ciclo = parseCiclo(cicloStr, tipo);
-  if (!ciclo) return null;
-
-  const hoy = new Date().toISOString().slice(0, 10);
-  const fechaHasta = ciclo.fecha_hasta < hoy ? ciclo.fecha_hasta : hoy;
-
-  const rows = db.prepare(`
-    SELECT concepto, 
-           SUM(egreso) as total_egreso,
-           SUM(ingreso) as total_ingreso,
-           COUNT(*) as cant_movimientos
-    FROM transacciones
-    WHERE fecha >= ? AND fecha <= ? AND ${FILTRO_OPERATIVO}
-    GROUP BY concepto ORDER BY total_egreso DESC
-  `).all(ciclo.fecha_desde, fechaHasta);
-
-  const totalEgresos = rows.reduce((s, r) => s + (r.total_egreso || 0), 0);
-  const totalIngresos = rows.reduce((s, r) => s + (r.total_ingreso || 0), 0);
-  const totalMovimientos = rows.reduce((s, r) => s + r.cant_movimientos, 0);
-
-  // Presupuestos del ciclo
-  const presupuestos = db.prepare(
-    "SELECT * FROM presupuestos WHERE ciclo = ?"
-  ).all(ciclo.ciclo);
-  const presupuestoMap = {};
-  presupuestos.forEach(p => { presupuestoMap[p.concepto] = p.monto_anual; });
-
-  return { ciclo, rows, totalEgresos, totalIngresos, totalMovimientos, presupuestoMap, fechaHasta };
-}
-
-function getInformeMensual(anio, mes) {
-  const periodo = `${anio}-${String(mes).padStart(2, '0')}`;
-  const rows = db.prepare(`
-    SELECT concepto, 
-           SUM(egreso) as total_egreso,
-           SUM(ingreso) as total_ingreso,
-           COUNT(*) as cant
-    FROM transacciones WHERE fecha LIKE ? AND ${FILTRO_OPERATIVO}
-    GROUP BY concepto ORDER BY total_egreso DESC
-  `).all(`${periodo}-%`);
-
-  const totalEgresos = rows.reduce((s, r) => s + (r.total_egreso || 0), 0);
-  const totalIngresos = rows.reduce((s, r) => s + (r.total_ingreso || 0), 0);
-
-  // Presupuestos del ciclo que contiene ese mes
-  const ciclo = mes >= 3
-    ? parseCiclo(`${anio}/${anio + 1}`)
-    : parseCiclo(`${anio - 1}/${anio}`);
-  
-  const presupuestos = ciclo ? db.prepare(
-    "SELECT * FROM presupuestos WHERE ciclo = ?"
-  ).all(ciclo.ciclo) : [];
-  const presupuestoMap = {};
-  presupuestos.forEach(p => { presupuestoMap[p.concepto] = p.monto_anual / 12; }); // mensualizado
-
-  return { periodo, rows, totalEgresos, totalIngresos, presupuestoMap, ciclo };
-}
-
-// ── CRON INFORME MENSUAL WhatsApp ─────────────────────────────────────────────
-function scheduleInformeMensual() {
-  function checkAndSend() {
-    const ahora = new Date();
-    if (ahora.getDate() === 1 && ahora.getHours() === 8) {
-      // Primer día del mes a las 8am → enviar informe del mes anterior
-      const mesAnterior = ahora.getMonth(); // 0-11, el mes actual -1 = mes anterior (0=enero → diciembre año anterior)
-      const anio = mesAnterior === 0 ? ahora.getFullYear() - 1 : ahora.getFullYear();
-      const mes = mesAnterior === 0 ? 12 : mesAnterior;
-      enviarInformeMensualWhatsApp(anio, mes);
-    }
-  }
-  // Chequear cada hora
-  setInterval(checkAndSend, 60 * 60 * 1000);
-  console.log("📅 Cron de informe mensual programado (1ro de cada mes, 8am)");
-}
-
-async function enviarInformeMensualWhatsApp(anio, mes) {
-  if (!NUMERO_ADMIN || !TWILIO_NUMBER) {
-    console.log("⚠️ No se puede enviar informe: falta NUMERO_ADMIN o TWILIO_NUMBER");
-    return;
-  }
-
-  const meses = ["","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
-  const informe = getInformeMensual(anio, mes);
-  
-  let msg = `📊 *IMPROLUX — Informe ${meses[mes]} ${anio}*\n\n`;
-  
-  if (!informe.rows.length) {
-    msg += "Sin movimientos en este período.\n";
-  } else {
-    const lineas = informe.rows.filter(r => r.total_egreso > 0).map(r => {
-      const presup = informe.presupuestoMap[r.concepto];
-      const pct = presup ? ` (${((r.total_egreso / presup) * 100).toFixed(0)}% presup.)` : "";
-      const warn = presup && r.total_egreso > presup ? " ⚠️" : "";
-      return `  • ${r.concepto}: $${fmt(r.total_egreso)}${pct}${warn}`;
-    });
-    msg += lineas.join("\n");
-    msg += `\n\n📤 Egresos: $${fmt(informe.totalEgresos)} USD`;
-    msg += `\n📥 Ingresos: $${fmt(informe.totalIngresos)} USD`;
-    msg += `\n💰 Neto: $${fmt(informe.totalIngresos - informe.totalEgresos)} USD`;
-    if (PUBLIC_URL) {
-      msg += `\n\n📄 PDF detallado: ${PUBLIC_URL}/api/informe-mensual-pdf?anio=${anio}&mes=${mes}`;
-    }
-  }
-
-  try {
-    await twilioClient.messages.create({
-      body: msg,
-      from: TWILIO_NUMBER,
-      to: NUMERO_ADMIN
-    });
-    console.log(`✅ Informe mensual enviado a ${NUMERO_ADMIN}`);
-  } catch (e) {
-    console.error("❌ Error enviando informe:", e.message);
-  }
-}
-
-// ── CONTEXTO IA ───────────────────────────────────────────────────────────────
-// ── HERRAMIENTA DE CONSULTA (el bot lee TODA la base con SQL de solo lectura) ──
-const DB_SCHEMA = `Base SQLite de IMPROLUX. Montos en USD. El ciclo ganadero va de MARZO a FEBRERO del año siguiente. Tablas y columnas:
-- transacciones(id, fecha 'YYYY-MM-DD', concepto [=categoría de gasto/ingreso], detalle, ingreso, egreso, proveedor, es_cc, tc, fuente) — TODOS los movimientos.
-- cuentas_corrientes(id, proveedor, notas) — solo el nombre y las notas, NO tiene saldo.
-- cc_movimientos(id, fecha, proveedor, monto, medio, notas) — LOS PAGOS a proveedores de cuenta corriente. Son movimientos internos: NO están en transacciones y NO afectan el flujo de caja.
-  ATENCIÓN: los pagos a un proveedor NUNCA están en transacciones.ingreso. Están acá.
-  Compras de un proveedor = SUM(egreso) FROM transacciones WHERE LOWER(proveedor)=LOWER(?) AND concepto != 'PAGO CUENTA CORRIENTE'
-  Pagos de un proveedor    = SUM(monto)  FROM cc_movimientos WHERE LOWER(proveedor)=LOWER(?)
-  Saldo (deuda)            = compras - pagos
-  Si al calcular la deuda de un proveedor te da que no hay pagos, casi seguro estás mirando transacciones en vez de cc_movimientos.
-- CARTERA DE CHEQUES DE TERCEROS: los recibidos quedan EN_CARTERA (o PENDIENTE, los viejos) mientras los tenemos en mano; después pasan a COBRADO, ENDOSADO o RECHAZADO. Lo que está en cartera NO movió el flujo. Un cheque ENDOSADO generó dos transacciones del mismo monto y fecha (el cobro y el pago en el mismo acto), por eso no movió la caja. Para anotar o mover un cheque de terceros usá recibir_cheque / cobrar_cheque / endosar_cheque, no escribas la tabla a mano.
-- cheques(id, fecha_emision, fecha_cobro, tipo 'EMITIDO'/'RECIBIDO', proveedor, monto, estado 'PENDIENTE'/'COBRADO', banco, concepto)
-- inversores(id, inversor, fecha_ingreso, capital, tasa, estado, notas)
-- dividendos(id, socio, monto, fecha, notas)
-- lotes(id, nombre, hectareas, ha_sembrables [=ha aprovechables que se siembran], notas)
-- ordenes_trabajo(id, numero, anio [AÑO CALENDARIO: 2026, 2027, etc. — NO es el ciclo ganadero], lote, titulo, ciclo, hectareas, estado 'PLANIFICADA'/'EN_EJECUCION'/'EJECUTADA', total_planificado, total_ejecutado). Un lote multi puede venir como "A + B + C". IMPORTANTE: las órdenes se filtran por anio (año calendario): "las órdenes/insumos de 2026" = WHERE anio = 2026. NO uses el ciclo ganadero (marzo-febrero) para las órdenes; el ciclo es solo para transacciones/finanzas.
-- orden_items(id, orden_id, tipo 'INSUMO'/'SERVICIO', etapa, producto_id, descripcion, dosis, cantidad, unidad, precio_unitario, total, ejecutado 0/1, cantidad_ejecutada, total_ejecutado)
-- stock_productos(id, nombre, categoria, unidad, cantidad [=stock actual], precio_unitario [=costo promedio])
-- stock_movimientos(id, producto_id, fecha, tipo 'ENTRADA'/'SALIDA'/'AJUSTE', cantidad, precio_unitario)
-- presupuestos(id, ciclo, concepto, monto_anual)
-
-GASTO OPERATIVO vs NO OPERATIVO: los conceptos DIVIDENDOS, RETIRO SOCIOS y APORTE
-SOCIOS son distribución de resultado o movimientos de capital: afectan la caja pero
-NO son gasto del negocio. Al informar gastos, costos del ejercicio o comparar contra
-el presupuesto, EXCLUÍLOS. Si te preguntan por el flujo de caja o el saldo, ahí sí
-van incluidos. Cuando muestres un total de gastos, podés aclarar aparte cuánto se
-retiró en dividendos.
-- diario_campo(id, campo, fecha, tipo 'LLUVIA'/'ACONTECIMIENTO', mm, titulo, detalle). El registro pluviométrico y el diario del campo: las lluvias son las filas con tipo='LLUVIA' y los milímetros están en mm. Para acumulados usá SUM(mm) filtrando por fecha (ej: lo que va del mes = WHERE tipo='LLUVIA' AND substr(fecha,1,7)='2026-08'). SIEMPRE respondé las preguntas de lluvia consultando esta tabla; nunca digas que no manejás datos de lluvia.
-- tareas_campo(id, campo, texto, estado 'PENDIENTE'/'HECHA', fecha)
-Insumos faltantes de un año = por cada orden_items con tipo='INSUMO', ejecutado=0 y producto_id, sumar cantidad por producto y restar stock_productos.cantidad.`;
-
-const DASHBOARD_TOOL = {
-  name: "consultar_datos",
-  description: "Ejecuta una consulta SQL de SOLO LECTURA (SELECT) sobre la base de IMPROLUX para responder cualquier pregunta del usuario sobre sus datos. Usala SIEMPRE que necesites un dato que no tengas a mano (gastos, ingresos, saldos, cheques, stock, órdenes, insumos faltantes, lo que sea). Podés hacer varias consultas si hace falta.\n\n" + DB_SCHEMA,
-  input_schema: {
-    type: "object",
-    properties: { sql: { type: "string", description: "Una única consulta SELECT válida de SQLite (solo lectura)." } },
-    required: ["sql"]
-  }
-};
-
-function consultarDB(input) {
-  try {
-    const q = String(input?.sql || "").trim().replace(/;+\s*$/, "");
-    if (!/^select\b/i.test(q)) return JSON.stringify({ error: "Solo se permiten consultas SELECT." });
-    if (/\b(insert|update|delete|drop|alter|attach|detach|pragma|create|replace|vacuum|reindex)\b/i.test(q))
-      return JSON.stringify({ error: "Consulta no permitida (solo lectura)." });
-    if (q.includes(";")) return JSON.stringify({ error: "Una sola consulta por vez." });
-    const rows = db.prepare(q).all();
-    const cap = rows.slice(0, 300);
-    return JSON.stringify({ filas: cap, total_filas: rows.length, truncado: rows.length > 300 });
-  } catch (e) {
-    return JSON.stringify({ error: String(e.message).slice(0, 200) });
-  }
-}
-
-
-// El contexto del bot vive en prompt.js, uno solo para todos los sistemas.
-// Lo único propio de este servidor es la config de abajo; el resto del texto es
-// compartido, así que una acción nueva se documenta una vez y la saben todos.
-async function buildContexto() {
-  return promptBot.construir({
-    db, eventos, cheques, FILTRO_OPERATIVO, CATEGORIAS, fmt,
-    getTipoCambio, getUltimasTransacciones, getResumenCuentasCorrientes,
-    getChequesPendientes, getInversoresActivos, calcularDeudaInversor,
-    getCicloActual, getInformeCiclo, getDetalleCuentasParaBot
-  }, promptBot.IMPROLUX);
-}
-
-// ── HELPERS LABOREOS ─────────────────────────────────────────────────────────
-function calcularTotalLaboreo(laboreoId) {
-  const items = db.prepare("SELECT SUM(total) as total FROM laboreo_items WHERE laboreo_id = ?").get(laboreoId);
-  return items?.total || 0;
-}
-
-function getLaboreoDetalle(laboreoId) {
-  const lab = db.prepare("SELECT * FROM laboreos WHERE id = ?").get(laboreoId);
-  if (!lab) return null;
-  const items = db.prepare("SELECT * FROM laboreo_items WHERE laboreo_id = ? ORDER BY categoria, ejecutado, id").all(laboreoId);
-  const lote = db.prepare("SELECT * FROM lotes WHERE nombre = ?").get(lab.lote);
-  const totalEjec = items.filter(i=>i.ejecutado).reduce((s,i)=>s+i.total,0);
-  const pctAvance = items.length > 0 ? Math.round(items.filter(i=>i.ejecutado).length / items.length * 100) : 0;
-  return { ...lab, items, lote, totalEjec, pctAvance };
-}
-
-function recalcularTotalLaboreo(laboreoId) {
-  const total = calcularTotalLaboreo(laboreoId);
-  const ejecutado = db.prepare("SELECT COALESCE(SUM(total),0) as t FROM laboreo_items WHERE laboreo_id=? AND ejecutado=1").get(laboreoId).t || 0;
-  const countTotal = db.prepare("SELECT COUNT(*) as c FROM laboreo_items WHERE laboreo_id=?").get(laboreoId).c;
-  const countEjec = db.prepare("SELECT COUNT(*) as c FROM laboreo_items WHERE laboreo_id=? AND ejecutado=1").get(laboreoId).c;
-  // Auto-update laboreo estado
-  let estado = 'PLANIFICADO';
-  if (countEjec > 0 && countEjec < countTotal) estado = 'EN EJECUCION';
-  if (countTotal > 0 && countEjec === countTotal) estado = 'EJECUTADO';
-  db.prepare("UPDATE laboreos SET total_presupuestado=?, total_ejecutado=?, estado=? WHERE id=?").run(total, ejecutado, estado, laboreoId);
-  return { total, ejecutado, estado };
-}
-
-// ── HELPERS ÓRDENES DE TRABAJO + STOCK (v4.3) ─────────────────────────────────
-function getNextNumeroOrden(anio) {
-  const row = db.prepare("SELECT COALESCE(MAX(numero),0) as m FROM ordenes_trabajo WHERE anio = ?").get(anio);
-  return (row.m || 0) + 1;
-}
-
-function logCambioOrden(ordenId, texto) {
-  const hoy = new Date().toISOString().slice(0, 10);
-  db.prepare("INSERT INTO orden_cambios (orden_id, fecha, texto) VALUES (?,?,?)").run(ordenId, hoy, texto);
-}
-
-// Recalcula totales y estado de la orden (planificado, ejecutado, avance)
-function recalcularOrden(ordenId) {
-  const planificado = db.prepare("SELECT COALESCE(SUM(total),0) as t FROM orden_items WHERE orden_id=?").get(ordenId).t || 0;
-  const ejecutado = db.prepare("SELECT COALESCE(SUM(total_ejecutado),0) as t FROM orden_items WHERE orden_id=? AND ejecutado=1").get(ordenId).t || 0;
-  const countTotal = db.prepare("SELECT COUNT(*) as c FROM orden_items WHERE orden_id=?").get(ordenId).c;
-  const countEjec = db.prepare("SELECT COUNT(*) as c FROM orden_items WHERE orden_id=? AND ejecutado=1").get(ordenId).c;
-  let estado = 'PLANIFICADA';
-  if (countEjec > 0 && countEjec < countTotal) estado = 'EN_EJECUCION';
-  if (countTotal > 0 && countEjec === countTotal) estado = 'EJECUTADA';
-  db.prepare("UPDATE ordenes_trabajo SET total_planificado=?, total_ejecutado=?, estado=? WHERE id=?")
-    .run(planificado, ejecutado, estado, ordenId);
-  const pctAvance = countTotal > 0 ? Math.round(countEjec / countTotal * 100) : 0;
-  return { total_planificado: planificado, total_ejecutado: ejecutado, estado, pctAvance };
-}
-
-function getOrdenDetalle(ordenId) {
-  const ord = db.prepare("SELECT * FROM ordenes_trabajo WHERE id = ?").get(ordenId);
-  if (!ord) return null;
-  const items = db.prepare(`
-    SELECT oi.*, sp.nombre as producto_nombre, sp.cantidad as stock_actual
-    FROM orden_items oi
-    LEFT JOIN stock_productos sp ON sp.id = oi.producto_id
-    WHERE oi.orden_id = ? ORDER BY oi.tipo, oi.ejecutado, oi.id
-  `).all(ordenId);
-  const cambios = db.prepare("SELECT * FROM orden_cambios WHERE orden_id = ? ORDER BY id DESC").all(ordenId);
-  const pctAvance = items.length ? Math.round(items.filter(i=>i.ejecutado).length / items.length * 100) : 0;
-  // ha sembrables del lote (referencia para sugerir ha de la orden)
-  const loteInfo = ord.lote ? db.prepare("SELECT hectareas, ha_sembrables FROM lotes WHERE nombre = ?").get(ord.lote) : null;
-  return { ...ord, numero_display: `${ord.numero}/${ord.anio}`, items, cambios, pctAvance,
-    lote_hectareas: loteInfo?.hectareas ?? null, lote_ha_sembrables: loteInfo?.ha_sembrables ?? null };
-}
-
-// Recalcula cantidad/total de los items con dosis>0 (no ejecutados) según las ha de la orden
-function recomputarDosisOrden(ordenId) {
-  const ord = db.prepare("SELECT hectareas FROM ordenes_trabajo WHERE id = ?").get(ordenId);
-  const ha = parseFloat(ord?.hectareas) || 0;
-  if (ha <= 0) return;
-  const items = db.prepare("SELECT * FROM orden_items WHERE orden_id = ? AND ejecutado = 0 AND dosis > 0").all(ordenId);
-  const upd = db.prepare("UPDATE orden_items SET cantidad = ?, total = ? WHERE id = ?");
-  items.forEach(i => { const cant = i.dosis * ha; upd.run(cant, cant * i.precio_unitario, i.id); });
-}
-
-// Suma de ha aprovechables (sembrables) de una lista de nombres de lote
-function haDeLotes(loteArr) {
-  return (loteArr || []).reduce((s, n) => {
-    const lt = db.prepare("SELECT ha_sembrables FROM lotes WHERE nombre = ?").get(n);
-    return s + (parseFloat(lt?.ha_sembrables) || 0);
-  }, 0);
-}
-// Normaliza el input de lotes (array o string) → array de nombres en mayúscula
-function normalizarLotes(lotes, lote) {
-  let arr = Array.isArray(lotes) ? lotes : (lote ? [lote] : []);
-  return arr.filter(Boolean).map(x => String(x).toUpperCase().trim());
-}
-
-// ENTRADA de stock: suma cantidad y recalcula costo promedio ponderado
-function entradaStock(productoId, cantidad, precioUnitario, fecha, notas, ordenId = null) {
-  const p = db.prepare("SELECT * FROM stock_productos WHERE id = ?").get(productoId);
-  if (!p) return null;
-  const cant = parseFloat(cantidad) || 0;
-  const precio = parseFloat(precioUnitario) || 0;
-  const nuevaCantidad = (p.cantidad || 0) + cant;
-  // Promedio ponderado: solo si hay precio de entrada; si no, mantiene el costo previo
-  let nuevoPrecio = p.precio_unitario || 0;
-  if (precio > 0 && nuevaCantidad > 0) {
-    nuevoPrecio = ((p.cantidad || 0) * (p.precio_unitario || 0) + cant * precio) / nuevaCantidad;
-  }
-  db.prepare("UPDATE stock_productos SET cantidad=?, precio_unitario=? WHERE id=?").run(nuevaCantidad, nuevoPrecio, productoId);
-  db.prepare("INSERT INTO stock_movimientos (producto_id,fecha,tipo,cantidad,precio_unitario,orden_id,notas) VALUES (?,?,'ENTRADA',?,?,?,?)")
-    .run(productoId, fecha, cant, precio, ordenId, notas || '');
-  return { cantidad: nuevaCantidad, precio_unitario: nuevoPrecio };
-}
-
-// Concepto contable por defecto según el rubro del insumo (para no inventar conceptos)
-function conceptoPorRubro(rubro, categoria) {
-  const r = (rubro || '').toUpperCase();
-  if (r === 'VETERINARIO') return 'INSUMOS VETERINARIOS';
-  if (r === 'ALIMENTO') return 'ALIMENTACION RECRIA';
-  if (r === 'GENETICA') return 'INSUMOS VETERINARIOS';
-  if (r === 'AGRICOLA') return 'VERDEOS Y PASTURAS';
-  return 'INSUMOS VETERINARIOS';
-}
-
-// COMPRA que carga stock: un solo movimiento → egreso en el flujo + entrada al stock.
-// Presentación opcional: N envases × contenido (ej. 10 frascos × 250 ml) a precio por envase.
-function comprarInsumo(o) {
-  const campo = (o.campo || 'LA AMISTAD').toUpperCase();
-  const fecha = o.fecha || new Date().toISOString().slice(0, 10);
-  const nombre = (o.producto || o.nombre || '').trim();
-  if (!nombre) return { error: 'Falta el nombre del insumo' };
-
-  const envases = parseFloat(o.envases) || 0;
-  const contenido = parseFloat(o.contenido_envase) || 0;           // ml/kg por envase (opcional)
-  const precioEnvase = parseFloat(o.precio_envase);
-  const unidad = o.unidad || (contenido > 0 ? 'ml' : 'unidad');
-
-  // Cantidad total (en unidad base) y costo total
-  let cantTotal, costoTotal;
-  if (contenido > 0 && envases > 0) {
-    cantTotal = envases * contenido;                               // 10 × 250 = 2500 ml
-    costoTotal = envases * (isNaN(precioEnvase) ? (parseFloat(o.precio_unitario) || 0) * contenido : precioEnvase);
-  } else {
-    cantTotal = envases > 0 ? envases : (parseFloat(o.cantidad) || 0);
-    const pu = !isNaN(precioEnvase) ? precioEnvase : (parseFloat(o.precio_unitario) || 0);
-    costoTotal = cantTotal * pu;
-  }
-  const precioUnit = cantTotal > 0 ? costoTotal / cantTotal : 0;   // costo por ml/kg/unidad
-  if (cantTotal <= 0) return { error: 'La cantidad de la compra es 0' };
-
-  // Buscar producto por nombre (nombre es único a nivel base); si no existe, crearlo
-  let prod = db.prepare("SELECT * FROM stock_productos WHERE LOWER(nombre) = LOWER(?)").get(nombre);
-  if (!prod) {
-    const r = db.prepare("INSERT INTO stock_productos (nombre,rubro,categoria,unidad,cantidad,precio_unitario,campo) VALUES (?,?,?,?,0,0,?)")
-      .run(nombre.toUpperCase(), (o.rubro || 'VETERINARIO').toUpperCase(), (o.categoria || 'OTRO').toUpperCase(), unidad, campo);
-    prod = db.prepare("SELECT * FROM stock_productos WHERE id = ?").get(r.lastInsertRowid);
-  }
-
-  // 1) Entrada al stock (recalcula costo promedio ponderado)
-  const presentacion = contenido > 0 && envases > 0 ? `${envases} × ${contenido}${prod.unidad || unidad}` : `${cantTotal} ${prod.unidad || unidad}`;
-  const detalleStock = `Compra ${presentacion}${o.proveedor ? ' — ' + o.proveedor : ''}`;
-  entradaStock(prod.id, cantTotal, precioUnit, fecha, detalleStock);
-
-  // 2) Egreso en el flujo (una sola vez, marcado fuente='compra_insumo')
-  const concepto = o.concepto || conceptoPorRubro(prod.rubro || o.rubro, prod.categoria || o.categoria);
-  const detalleFlujo = `Compra ${presentacion} de ${prod.nombre}`;
-  const tr = db.prepare("INSERT INTO transacciones (fecha,concepto,detalle,ingreso,egreso,proveedor,tc,fuente) VALUES (?,?,?,0,?,?,0,'compra_insumo')")
-    .run(fecha, concepto, detalleFlujo, Math.round(costoTotal * 100) / 100, o.proveedor || '');
-
-  return {
-    ok: true, producto_id: prod.id, producto: prod.nombre, campo,
-    cantidad_total: cantTotal, unidad: prod.unidad || unidad,
-    costo_total: Math.round(costoTotal * 100) / 100, precio_unitario: Math.round(precioUnit * 10000) / 10000,
-    concepto, proveedor: o.proveedor || '', transaccion_id: tr.lastInsertRowid
-  };
-}
-
-// SALIDA de stock: descuenta cantidad (permite negativo, sin bloquear ni alertar)
-function salidaStock(productoId, cantidad, fecha, notas, ordenId = null) {
-  const p = db.prepare("SELECT * FROM stock_productos WHERE id = ?").get(productoId);
-  if (!p) return null;
-  const cant = parseFloat(cantidad) || 0;
-  const nuevaCantidad = (p.cantidad || 0) - cant;
-  db.prepare("UPDATE stock_productos SET cantidad=? WHERE id=?").run(nuevaCantidad, productoId);
-  db.prepare("INSERT INTO stock_movimientos (producto_id,fecha,tipo,cantidad,precio_unitario,orden_id,notas) VALUES (?,?,'SALIDA',?,?,?,?)")
-    .run(productoId, fecha, cant, p.precio_unitario || 0, ordenId, notas || '');
-  return { cantidad: nuevaCantidad, precio_unitario: p.precio_unitario || 0 };
-}
-
-function getStockValorizado(campo) {
-  const productos = campo
-    ? db.prepare("SELECT * FROM stock_productos WHERE campo = ? ORDER BY rubro, categoria, nombre").all(campo)
-    : db.prepare("SELECT * FROM stock_productos ORDER BY rubro, categoria, nombre").all();
-  return productos.map(p => ({ ...p, rubro: p.rubro || 'AGRICOLA', valor: (p.cantidad || 0) * (p.precio_unitario || 0) }));
-}
-
-// ── EJECUTAR ACCIÓN ───────────────────────────────────────────────────────────
-async function ejecutarAccion(accion) {
-  // Eventos del campo y cheques de terceros. Devuelven null si la acción no es
-  // suya, y sigue el resto.
-  if (eventos && eventos.MANEJA && eventos.MANEJA.includes(accion.accion)) {
-    const _r = eventos.ejecutarAccion(db, accion, { campo: "LA AMISTAD" });
-    if (_r != null) return _r;
-  }
-  if (cheques && cheques.MANEJA.includes(accion.accion)) {
-    const _r = cheques.ejecutarAccion(db, accion, { moneda: "USD", lleva_kg: false });
-    if (_r != null) return _r;
-  }
-  const hoy = new Date().toISOString().split("T")[0];
-  const tc = await getTipoCambio();
-
-  // REGISTRAR TRANSACCIÓN
-  if (accion.accion === "registrar_transaccion") {
-    const { concepto, detalle, proveedor } = accion;
-    let { ingreso, egreso } = accion;
-    if (!concepto) return "❌ Faltan datos para registrar.";
-
-    // Validar fecha — si es muy antigua o futura, usar hoy
-    let fecha = accion.fecha || hoy;
-    const fechaDate = new Date(fecha);
-    const diff = Math.abs(new Date() - fechaDate) / (1000 * 60 * 60 * 24);
-    if (isNaN(fechaDate) || diff > 365) fecha = hoy;
-
-    db.prepare(`
-      INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, proveedor, tc, fuente)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'whatsapp')
-    `).run(fecha || hoy, concepto, detalle || "", parseFloat(ingreso) || 0, parseFloat(egreso) || 0, proveedor || "", tc || 0);
-
-    const tipo = ingreso > 0 ? `📥 Ingreso: $${fmt(ingreso)} USD` : `📤 Egreso: $${fmt(egreso)} USD`;
-    return `✅ Registrado!\n📝 ${detalle || concepto}\n${tipo}\n📁 ${concepto}${proveedor ? `\n🏪 ${proveedor}` : ""}`;
-  }
-
-  // COMPRA DE INSUMO (egreso en flujo + entrada al stock, un solo paso)
-  if (accion.accion === "compra_insumo") {
-    const r = comprarInsumo(accion);
-    if (r.error) return `❌ ${r.error}`;
-    return `✅ Compra registrada!\n📦 ${r.producto}: +${fmt(r.cantidad_total)} ${r.unidad}\n📤 Egreso: $${fmt(r.costo_total)} USD (${r.concepto})${r.proveedor ? `\n🏪 ${r.proveedor}` : ""}\n💧 Costo: $${r.precio_unitario}/${r.unidad}\n\n_Impactó en el flujo y en el stock. No lo cargues de nuevo como gasto._`;
-  }
-
-  // NUEVO PROVEEDOR
-  if (accion.accion === "nuevo_proveedor") {
-    const { proveedor, notas } = accion;
-    if (!proveedor) return "❌ Falta el nombre del proveedor.";
-    try {
-      db.prepare("INSERT INTO cuentas_corrientes (proveedor, notas) VALUES (?, ?)").run(proveedor, notas || "");
-      return `✅ Proveedor creado!\n🏪 ${proveedor}\nSaldo inicial: $0.00 USD`;
-    } catch (e) {
-      if (e.message.includes("UNIQUE")) return `⚠️ El proveedor "${proveedor}" ya existe en cuentas corrientes.`;
-      return "❌ Error al crear proveedor.";
-    }
-  }
-
-  // PAGO A PROVEEDOR
-  if (accion.accion === "pago_proveedor") {
-    const { proveedor, monto, fecha, medio, notas } = accion;
-    if (!proveedor || !monto) return "❌ Faltan datos para registrar el pago.";
-
-    // Registrar en cc_movimientos — NO afecta flujo de caja
-    db.prepare(`
-      INSERT INTO cc_movimientos (fecha, proveedor, monto, medio, notas)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(fecha || hoy, proveedor, parseFloat(monto), medio || 'EFECTIVO', notas || `Pago a ${proveedor}`);
-
-    const saldoNuevo = getSaldoProveedor(proveedor);
-    return `✅ Pago CC registrado!\n🏪 ${proveedor}\n💰 $${fmt(monto)} USD\n📊 Saldo pendiente: $${fmt(saldoNuevo)} USD\n💡 No afecta el flujo de caja`;
-  }
-
-  // NUEVO CHEQUE
-  if (accion.accion === "nuevo_cheque") {
-    const { fecha_emision, fecha_cobro, tipo, proveedor, monto, banco, concepto } = accion;
-    if (!monto || !tipo) return "❌ Faltan datos para el cheque.";
-
-    const result = db.prepare(`
-      INSERT INTO cheques (fecha_emision, fecha_cobro, tipo, proveedor, monto, estado, banco, concepto)
-      VALUES (?, ?, ?, ?, ?, 'PENDIENTE', ?, ?)
-    `).run(fecha_emision || hoy, fecha_cobro || "", tipo, proveedor || "", parseFloat(monto), banco || "BROU", concepto || "");
-
-    const emoji = tipo === "RECIBIDO" ? "📥" : "📤";
-    return `✅ Cheque registrado! (ID: ${result.lastInsertRowid})\n${emoji} ${tipo}\n🏪 ${proveedor || "Sin proveedor"}\n💰 $${fmt(monto)} USD\n📅 Vence: ${fecha_cobro || "Sin fecha"}`;
-  }
-
-  // MARCAR CHEQUE COBRADO
-  if (accion.accion === "marcar_cheque_cobrado") {
-    const cheque = db.prepare("SELECT * FROM cheques WHERE id = ?").get(accion.id);
-    if (!cheque) return "❌ No encontré ese cheque.";
-    db.prepare("UPDATE cheques SET estado = 'COBRADO' WHERE id = ?").run(accion.id);
-    return `✅ Cheque #${accion.id} marcado como cobrado.\n🏪 ${cheque.proveedor}\n💰 $${fmt(cheque.monto)} USD`;
-  }
-
-  // NUEVO INVERSOR
-  if (accion.accion === "nuevo_inversor") {
-    const { inversor, capital, tasa, notas } = accion;
-    if (!inversor || !capital) return "❌ Faltan datos del inversor.";
-    const cap = parseFloat(capital);
-    const fecha = accion.fecha || hoy;
-
-    db.prepare(`
-      INSERT INTO inversores (inversor, fecha_ingreso, capital, tasa, deuda_actual, estado, notas)
-      VALUES (?, ?, ?, ?, ?, 'ACTIVO', ?)
-    `).run(inversor, fecha, cap, parseFloat(tasa) || 0.08, cap, notas || "");
-
-    // El capital entra como INGRESO de cash en el flujo
-    db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, proveedor, tc, fuente)
-      VALUES (?, 'INGRESO INVERSOR', ?, ?, 0, ?, ?, 'inversor')`)
-      .run(fecha, `Ingreso capital inversor ${inversor}`, cap, inversor, tc || 0);
-
-    return `✅ Inversor registrado!\n👤 ${inversor}\n💰 Capital: $${fmt(cap)} USD\n📥 Ingresó al flujo como cash\n📈 Tasa: ${(parseFloat(tasa || 0.08) * 100).toFixed(1)}% anual\n📅 ${fecha}`;
-  }
-
-  // ── INVERSORES: PAGOS, CORRECCIONES Y VUELTA ATRÁS ─────────────────────────
-  // Un inversor vive en dos lugares: su ficha y los movimientos de caja que
-  // generó. Cualquier cosa que se toque acá corrige los dos juntos, porque si
-  // se corrige uno solo el flujo de caja queda mintiendo.
-  const MON_INV = invTieneCol("transacciones", "egreso_kg") ? "ARS" : "USD";
-
-  // PAGO TOTAL — cancela todo lo que queda y cierra la ficha
-  if (accion.accion === "pago_inversor" || accion.accion === "devolucion_inversor") {
-    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
-    if (!inv) return `❌ No encontré un inversor llamado "${accion.inversor}".`;
-    if (inv.estado !== "ACTIVO") return `❌ ${inv.inversor} ya está cerrado (${inv.estado}).`;
-    const fecha = accion.fecha || hoy;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
-
-    const est = estadoInversor(inv, fecha);
-    const capital = est.capital_pendiente;
-    const interes = est.interes_corrido;
-    const total = est.deuda;
-    if (total <= 0) return `✅ A ${inv.inversor} ya no se le debe nada.`;
-
-    const ids = [];
-    if (capital > 0) {
-      const t = await egresoInversor({ fecha, concepto: "DEVOLUCION INVERSOR", detalle: `Devolución capital ${inv.inversor}`, monto: capital, proveedor: inv.inversor, tc });
-      ids.push(t.id);
-    }
-    if (interes > 0) {
-      const t = await egresoInversor({ fecha, concepto: "INTERESES", detalle: `Intereses inversor ${inv.inversor}`, monto: interes, proveedor: inv.inversor, tc });
-      ids.push(t.id);
-    }
-    try {
-      db.prepare(`INSERT INTO inversor_pagos (inversor_id, fecha, monto, aplicado_interes, aplicado_capital, transaccion_ids, cierra, notas)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?)`)
-        .run(inv.id, fecha, total, interes, capital, ids.join(","), accion.notas || "");
-    } catch (e) {}
-    db.prepare("UPDATE inversores SET estado = 'PAGADO', deuda_actual = 0 WHERE id = ?").run(inv.id);
-
-    const previo = est.devuelto > 0 ? `\n↩️ Ya había devuelto antes: $${fmt(est.devuelto)}` : "";
-    return `✅ Inversor pagado y cerrado\n👤 ${inv.inversor} [#${inv.id}]\n📅 ${fecha}\n💵 Capital devuelto: $${fmt(capital)}\n📈 Intereses: $${fmt(interes)}\n📤 Salida total del flujo: $${fmt(total)} ${MON_INV}${previo}`;
-  }
-
-  // PAGO PARCIAL — devolución a cuenta, la ficha queda abierta
-  if (accion.accion === "pago_parcial_inversor" || accion.accion === "pago_cuenta_inversor") {
-    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
-    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
-    if (inv.estado !== "ACTIVO") return `❌ ${inv.inversor} ya está cerrado (${inv.estado}). No se le pueden cargar pagos.`;
-    const monto = parseFloat(accion.monto);
-    if (!(monto > 0)) return "❌ Necesito el monto del pago.";
-    const fecha = accion.fecha || hoy;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
-    if (fecha < inv.fecha_ingreso)
-      return `❌ El pago (${fecha}) es anterior al ingreso del capital (${inv.fecha_ingreso}).\nSi la fecha de ingreso está mal cargada, corregila con "editar inversor ${inv.inversor} fecha ...".`;
-
-    const antes = estadoInversor(inv, fecha);
-    if (monto > antes.deuda + 0.01)
-      return `❌ Son $${fmt(monto)} pero al ${fecha} la deuda es $${fmt(antes.deuda)} (capital $${fmt(antes.capital_pendiente)} + interés $${fmt(antes.interes_corrido)}).\nSi querés cancelarlo del todo, decí "pagué todo al inversor ${inv.inversor}".`;
-
-    const aInteres = Math.round(Math.min(monto, antes.interes_corrido) * 100) / 100;
-    const aCapital = Math.round((monto - aInteres) * 100) / 100;
-
-    const ids = [];
-    if (aInteres > 0) {
-      const t = await egresoInversor({ fecha, concepto: "INTERESES", detalle: `Intereses inversor ${inv.inversor}`, monto: aInteres, proveedor: inv.inversor, tc });
-      ids.push(t.id);
-    }
-    if (aCapital > 0) {
-      const t = await egresoInversor({ fecha, concepto: "DEVOLUCION INVERSOR", detalle: `Devolución parcial capital ${inv.inversor}`, monto: aCapital, proveedor: inv.inversor, tc });
-      ids.push(t.id);
-    }
-    const ins = db.prepare(`INSERT INTO inversor_pagos (inversor_id, fecha, monto, aplicado_interes, aplicado_capital, transaccion_ids, cierra, notas)
-      VALUES (?, ?, ?, ?, ?, ?, 0, ?)`)
-      .run(inv.id, fecha, monto, aInteres, aCapital, ids.join(","), accion.notas || "");
-
-    const despues = estadoInversor(buscarInversor(inv.id));
-    if (despues.saldado) db.prepare("UPDATE inversores SET estado = 'PAGADO', deuda_actual = 0 WHERE id = ?").run(inv.id);
-    else db.prepare("UPDATE inversores SET deuda_actual = ? WHERE id = ?").run(despues.deuda, inv.id);
-
-    const cierre = despues.saldado
-      ? "🏁 Con esto queda saldado y cerrado."
-      : `📊 Capital pendiente: $${fmt(despues.capital_pendiente)}\n📈 Interés corrido: $${fmt(despues.interes_corrido)}\n💳 Deuda hoy: $${fmt(despues.deuda)} ${MON_INV}`;
-    return `✅ Pago parcial registrado [pago #${ins.lastInsertRowid}]\n👤 ${inv.inversor} [#${inv.id}]\n📅 ${fecha}\n📤 Pagado: $${fmt(monto)} ${MON_INV}\n   ↳ a intereses $${fmt(aInteres)} · a capital $${fmt(aCapital)}\n\n${cierre}`;
-  }
-
-  // VER UN INVERSOR CON SU HISTORIAL
-  if (accion.accion === "ver_inversor") {
-    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
-    if (!inv) return `❌ No encontré ese inversor.`;
-    const est = estadoInversor(inv);
-    const pagos = pagosDeInversor(inv.id);
-    const hist = pagos.length
-      ? pagos.map(p => `   [pago #${p.id}] ${p.fecha} · $${fmt(p.monto)} (int $${fmt(p.aplicado_interes)} · cap $${fmt(p.aplicado_capital)})${p.cierra ? " · cierre" : ""}`).join("\n")
-      : "   (sin devoluciones todavía)";
-    return `👤 *${inv.inversor}* [#${inv.id}] · ${inv.estado}\n📅 Ingreso: ${inv.fecha_ingreso}\n💰 Capital original: $${fmt(inv.capital)} ${MON_INV}\n📈 Tasa: ${(inv.tasa * 100).toFixed(1)}% anual\n\n*Devoluciones:*\n${hist}\n\n📊 Capital pendiente: $${fmt(est.capital_pendiente)}\n📈 Interés corrido: $${fmt(est.interes_corrido)}\n💳 Deuda hoy: $${fmt(est.deuda)} ${MON_INV}${inv.notas ? `\n\n📝 ${inv.notas}` : ""}`;
-  }
-
-  // DESHACER UN PAGO — borra el movimiento de caja y reabre si hacía falta
-  if (accion.accion === "deshacer_pago_inversor" || accion.accion === "borrar_pago_inversor") {
-    const pagoId = parseInt(accion.id, 10);
-    if (!pagoId) return `❌ Necesito el número del pago. Decí "ver inversor <nombre>" para verlos.`;
-    let pago;
-    try { pago = db.prepare("SELECT * FROM inversor_pagos WHERE id = ?").get(pagoId); } catch (e) { pago = null; }
-    if (!pago) return "❌ No encontré ese pago.";
-    const inv = db.prepare("SELECT * FROM inversores WHERE id = ?").get(pago.inversor_id);
-
-    const ids = String(pago.transaccion_ids || "").split(",").map(s => parseInt(s, 10)).filter(Boolean);
-    let borradas = 0;
-    for (const tid of ids) borradas += db.prepare("DELETE FROM transacciones WHERE id = ?").run(tid).changes;
-    db.prepare("DELETE FROM inversor_pagos WHERE id = ?").run(pagoId);
-
-    if (inv) {
-      const est = estadoInversor(inv);
-      db.prepare("UPDATE inversores SET estado = ?, deuda_actual = ? WHERE id = ?")
-        .run(est.saldado ? "PAGADO" : "ACTIVO", est.deuda, inv.id);
-      return `↩️ Pago #${pagoId} deshecho\n👤 ${inv.inversor} [#${inv.id}]\n📅 era del ${pago.fecha} por $${fmt(pago.monto)}\n🗑️ ${borradas} movimiento(s) de caja eliminados\n\n💳 Deuda ahora: $${fmt(est.deuda)} ${MON_INV}\n📌 Estado: ${est.saldado ? "PAGADO" : "ACTIVO"}`;
-    }
-    return `↩️ Pago #${pagoId} deshecho. ${borradas} movimiento(s) de caja eliminados.`;
-  }
-
-  // EDITAR INVERSOR — corrige la ficha y arrastra el ingreso de cash del alta
-  if (accion.accion === "editar_inversor" || accion.accion === "modificar_inversor") {
-    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
-    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
-
-    const nombre = accion.nombre !== undefined && String(accion.nombre).trim() ? String(accion.nombre).trim() : null;
-    const fecha = accion.fecha || null;
-    const cap = accion.capital !== undefined && accion.capital !== "" && accion.capital !== null ? parseFloat(accion.capital) : null;
-    let tasa = accion.tasa !== undefined && accion.tasa !== "" && accion.tasa !== null ? parseFloat(accion.tasa) : null;
-    const notas = accion.notas !== undefined ? String(accion.notas) : null;
-
-    if (fecha && !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return "❌ La fecha tiene que ser YYYY-MM-DD.";
-    if (cap !== null && !(cap > 0)) return "❌ El capital tiene que ser mayor a cero.";
-    if (tasa !== null && (isNaN(tasa) || tasa < 0)) return "❌ Esa tasa no es válida.";
-    if (tasa !== null && tasa > 1) tasa = tasa / 100;   // "8" es 8%, no 800%
-    if (nombre === null && !fecha && cap === null && tasa === null && notas === null)
-      return "❌ No me dijiste qué cambiar. Podés corregir fecha, capital, tasa, nombre o notas.";
-
-    const pagos = pagosDeInversor(inv.id);
-    if (fecha && pagos.some(p => p.fecha < fecha))
-      return `❌ No puedo mover el ingreso al ${fecha}: ya hay devoluciones cargadas antes de esa fecha.\nDeshacé esos pagos primero con "deshacer pago #id".`;
-
-    const nuevoNombre = nombre || inv.inversor;
-    const nuevaFecha = fecha || inv.fecha_ingreso;
-    const nuevoCap = cap !== null ? cap : inv.capital;
-    const nuevaTasa = tasa !== null ? tasa : inv.tasa;
-
-    if (nombre && nombre.toLowerCase() !== inv.inversor.toLowerCase()) {
-      const choque = db.prepare("SELECT id FROM inversores WHERE LOWER(inversor) = LOWER(?) AND id != ?").get(nombre, inv.id);
-      if (choque) return `❌ Ya hay otro inversor llamado "${nombre}" (#${choque.id}). Elegí otro nombre.`;
-    }
-
-    const campos = { inversor: nuevoNombre, fecha_ingreso: nuevaFecha, capital: nuevoCap, tasa: nuevaTasa };
-    if (notas !== null) campos.notas = notas;
-    if (invTieneCol("inversores", "capital_kg") && (cap !== null || fecha) && typeof getPrecioReferencia === "function") {
-      const mag = await getPrecioReferencia(nuevaFecha);
-      campos.capital_kg = mag && mag.precio ? nuevoCap / mag.precio : 0;
-    }
-    const sets = Object.keys(campos).map(k => `${k} = ?`).join(", ");
-    db.prepare(`UPDATE inversores SET ${sets} WHERE id = ?`).run(...Object.values(campos), inv.id);
-
-    // El ingreso de cash del alta tiene que quedar igual que la ficha
-    const alta = db.prepare("SELECT * FROM transacciones WHERE fuente = 'inversor' AND concepto = 'INGRESO INVERSOR' AND LOWER(proveedor) = LOWER(?) ORDER BY id ASC LIMIT 1").get(inv.inversor);
-    if (alta) {
-      const ct = { fecha: nuevaFecha, ingreso: nuevoCap, proveedor: nuevoNombre, detalle: `Ingreso capital inversor ${nuevoNombre}` };
-      if (invTieneCol("transacciones", "ingreso_kg") && typeof getPrecioReferencia === "function") {
-        const mag = await getPrecioReferencia(nuevaFecha);
-        ct.precio_mag = mag && mag.precio ? mag.precio : null;
-        ct.semana_mag = mag ? mag.semana : null;
-        ct.ingreso_kg = ct.precio_mag ? nuevoCap / ct.precio_mag : 0;
-        ct.tc = ct.precio_mag || 0;
-      }
-      const s2 = Object.keys(ct).map(k => `${k} = ?`).join(", ");
-      db.prepare(`UPDATE transacciones SET ${s2} WHERE id = ?`).run(...Object.values(ct), alta.id);
-    }
-    // Si cambió el nombre, los movimientos viejos tienen que seguirlo
-    if (nuevoNombre !== inv.inversor) {
-      db.prepare("UPDATE transacciones SET proveedor = ? WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?)").run(nuevoNombre, inv.inversor);
-    }
-
-    const act = buscarInversor(inv.id);
-    const est = estadoInversor(act);
-    db.prepare("UPDATE inversores SET deuda_actual = ? WHERE id = ?").run(est.deuda, inv.id);
-
-    const cambios = [];
-    if (nombre) cambios.push(`nombre: ${inv.inversor} → ${nuevoNombre}`);
-    if (fecha) cambios.push(`fecha de ingreso: ${inv.fecha_ingreso} → ${nuevaFecha}`);
-    if (cap !== null) cambios.push(`capital: $${fmt(inv.capital)} → $${fmt(nuevoCap)}`);
-    if (tasa !== null) cambios.push(`tasa: ${(inv.tasa * 100).toFixed(1)}% → ${(nuevaTasa * 100).toFixed(1)}%`);
-    if (notas !== null) cambios.push("notas actualizadas");
-
-    return `✅ Inversor corregido\n👤 ${nuevoNombre} [#${inv.id}]\n\n${cambios.map(c => "• " + c).join("\n")}\n\n${alta ? "📥 El ingreso de cash en el flujo quedó corregido igual.\n" : "⚠️ No encontré el ingreso de cash del alta para corregir.\n"}💳 Deuda hoy: $${fmt(est.deuda)} ${MON_INV}`;
-  }
-
-  // BORRAR INVERSOR — saca la ficha y todos los movimientos que generó
-  if (accion.accion === "borrar_inversor" || accion.accion === "eliminar_inversor") {
-    const inv = buscarInversor(accion.id != null ? accion.id : accion.inversor);
-    if (!inv) return `❌ No encontré ese inversor. Decí "ver inversores" para ver la lista con sus números.`;
-    const homonimos = db.prepare("SELECT COUNT(*) n FROM inversores WHERE LOWER(inversor) = LOWER(?)").get(inv.inversor).n;
-    if (homonimos > 1)
-      return `⚠️ Hay ${homonimos} inversores con el nombre "${inv.inversor}" y los movimientos de caja se identifican por nombre, así que no puedo borrar uno sin tocar los del otro.\nRenombrá uno con "editar inversor" y después borralo.`;
-
-    const movs = movimientosInversor(inv.inversor);
-    const totalIn = movs.reduce((s, t) => s + (t.ingreso || 0), 0);
-    const totalOut = movs.reduce((s, t) => s + (t.egreso || 0), 0);
-    db.prepare("DELETE FROM transacciones WHERE fuente = 'inversor' AND LOWER(proveedor) = LOWER(?)").run(inv.inversor);
-    try { db.prepare("DELETE FROM inversor_pagos WHERE inversor_id = ?").run(inv.id); } catch (e) {}
-    db.prepare("DELETE FROM inversores WHERE id = ?").run(inv.id);
-
-    return `🗑️ Inversor eliminado\n👤 ${inv.inversor} [#${inv.id}]\n📅 Ingreso: ${inv.fecha_ingreso}\n💰 Capital: $${fmt(inv.capital)} ${MON_INV}\n\n🧹 Se borraron ${movs.length} movimiento(s) de caja:\n   • ingresos $${fmt(totalIn)}\n   • egresos $${fmt(totalOut)}\n\nEl flujo de caja queda como si nunca se hubiera cargado.`;
-  }
-
-  // BORRAR TRANSACCIÓN (borrado real)
-  if (accion.accion === "anular_transaccion" || accion.accion === "borrar_transaccion") {
-    const t = db.prepare("SELECT * FROM transacciones WHERE id = ?").get(accion.id);
-    if (!t) return "❌ No encontré esa transacción con ese ID.";
-    db.prepare("DELETE FROM transacciones WHERE id = ?").run(accion.id);
-    return `🗑️ Eliminado!\n📝 ${t.detalle || t.concepto}\n💰 ${t.egreso > 0 ? `-$${fmt(t.egreso)}` : `+$${fmt(t.ingreso)}`} USD\n📅 ${t.fecha}`;
-  }
-
-  // EDITAR TRANSACCIÓN
-  if (accion.accion === "editar_transaccion") {
-    const t = db.prepare("SELECT * FROM transacciones WHERE id = ?").get(accion.id);
-    if (!t) return "❌ No encontré esa transacción.";
-    const campos = {};
-    if (accion.concepto) campos.concepto = accion.concepto;
-    if (accion.detalle) campos.detalle = accion.detalle;
-    if (accion.egreso !== undefined) campos.egreso = parseFloat(accion.egreso);
-    if (accion.ingreso !== undefined) campos.ingreso = parseFloat(accion.ingreso);
-    if (accion.proveedor !== undefined) campos.proveedor = accion.proveedor;
-    if (accion.fecha) campos.fecha = accion.fecha;
-    if (!Object.keys(campos).length) return "❌ No hay campos para editar.";
-    const sets = Object.keys(campos).map(k => `${k} = ?`).join(', ');
-    db.prepare(`UPDATE transacciones SET ${sets} WHERE id = ?`).run(...Object.values(campos), accion.id);
-    return `✅ Transacción #${accion.id} actualizada!\n📝 ${campos.detalle || t.detalle}`;
-  }
-
-  // VER ÚLTIMOS
-  if (accion.accion === "ver_ultimos") {
-    const ultimos = getUltimasTransacciones(8);
-    if (!ultimos.length) return "📋 No hay transacciones registradas.";
-    const lineas = ultimos.map((t, i) =>
-      `${i + 1}. [#${t.id}] ${t.concepto} · ${t.egreso > 0 ? `-$${fmt(t.egreso)}` : `+$${fmt(t.ingreso)}`} · ${t.fecha}${t.proveedor ? ` · ${t.proveedor}` : ""}`
-    ).join("\n");
-    return `📋 *Últimas transacciones:*\n\n${lineas}\n\nPara anular alguna decí "anular #ID"`;
-  }
-
-  // VER CUENTAS CORRIENTES
-  if (accion.accion === "ver_cc_detalle") {
-    const { proveedor } = accion;
-    if (!proveedor) return "❌ Necesito el nombre del proveedor.";
-    const detalle = getDetalleCuentaCorriente(proveedor);
-    if (!detalle.length) return `📋 No hay movimientos para ${proveedor}.`;
-    const saldo = getSaldoProveedor(proveedor);
-    const lineas = detalle.slice(-15).map(t => {
-      const emoji = t.tipo === 'COMPRA' ? '📤' : '💳';
-      return `${emoji} ${t.fecha} · ${t.detalle||t.concepto} · $${fmt(t.monto)} · Saldo: $${fmt(t.saldo_acumulado)}`;
-    }).join("\n");
-    return `📊 *CC ${proveedor}*\n\n${lineas}\n\n💰 Saldo actual: $${fmt(saldo)} USD`;
-  }
-
-  if (accion.accion === "ver_cuentas") {
-    const cuentas = getResumenCuentasCorrientes();
-    if (!cuentas.length) return "📋 No hay cuentas corrientes con saldo pendiente.";
-    const lineas = cuentas.map(c =>
-      `${c.saldo > 0 ? "🔴" : "🟢"} ${c.proveedor}: $${fmt(Math.abs(c.saldo))} USD ${c.saldo > 0 ? "(debemos)" : "(a favor)"}`
-    ).join("\n");
-    const total = cuentas.reduce((s, c) => s + c.saldo, 0);
-    return `🔄 *Cuentas Corrientes:*\n\n${lineas}\n\n💳 Total adeudado: $${fmt(total)} USD`;
-  }
-
-  // VER CHEQUES
-  if (accion.accion === "ver_cheques") {
-    const cheques = getChequesPendientes();
-    if (!cheques.length) return "✅ No hay cheques pendientes.";
-    const lineas = cheques.map(c =>
-      `${c.tipo === "EMITIDO" ? "📤" : "📥"} [#${c.id}] ${c.proveedor || "Sin prov."} · $${fmt(c.monto)} USD · vence ${c.fecha_cobro || "sin fecha"}`
-    ).join("\n");
-    const total = cheques.reduce((s, c) => s + c.monto, 0);
-    return `🏦 *Cheques pendientes:*\n\n${lineas}\n\n💳 Total: $${fmt(total)} USD`;
-  }
-
-  // VER INVERSORES
-  if (accion.accion === "ver_inversores") {
-    const inversores = getInversoresActivos();
-    if (!inversores.length) return "📋 No hay inversores activos.";
-    const lineas = inversores.map(i => {
-      const e = estadoInversor(i);
-      const dev = e.devuelto > 0 ? `\n   Devuelto: ${fmt(e.devuelto)} · capital pendiente: ${fmt(e.capital_pendiente)}` : "";
-      return `👤 ${i.inversor} [#${i.id}]\n   Capital: ${fmt(i.capital)} · Tasa: ${(i.tasa * 100).toFixed(1)}% · desde ${i.fecha_ingreso}${dev}\n   Deuda actual: ${fmt(e.deuda)} USD`;
-    }).join("\n\n");
-    const totalDeuda = inversores.reduce((s, i) => s + calcularDeudaInversor(i), 0);
-    return `👥 *Inversores activos:*\n\n${lineas}\n\n💳 Deuda total: $${fmt(totalDeuda)} USD`;
-  }
-
-  // RESUMEN MES — acepta mes/año específico
-  if (accion.accion === "resumen_mes") {
-    // Detectar si piden un mes específico (ej: "marzo 2026" → fecha_desde en el JSON)
-    const periodo = accion.periodo || new Date().toISOString().slice(0, 7);
-    const rows = db.prepare(`
-      SELECT concepto, SUM(egreso) as total_egreso, SUM(ingreso) as total_ingreso
-      FROM transacciones WHERE fecha LIKE ? AND ${FILTRO_OPERATIVO}
-      GROUP BY concepto ORDER BY total_egreso DESC
-    `).all(`${periodo}-%`);
-
-    if (!rows.length) return `📊 No hay movimientos en ${periodo}.`;
-
-    const totalEgresos = rows.reduce((s, r) => s + (r.total_egreso || 0), 0);
-    const totalIngresos = rows.reduce((s, r) => s + (r.total_ingreso || 0), 0);
-    const lineas = rows.filter(r => r.total_egreso > 0)
-      .map(r => `  • ${r.concepto}: $${fmt(r.total_egreso)}`).join("\n");
-
-    return `📊 *Resumen ${periodo}*\n\n${lineas || "Sin egresos"}\n\n📤 Total egresos: $${fmt(totalEgresos)} USD\n📥 Total ingresos: $${fmt(totalIngresos)} USD\n💰 Neto: $${fmt(totalIngresos - totalEgresos)} USD`;
-  }
-
-  // RESUMEN POR PERÍODO
-  if (accion.accion === "resumen_periodo") {
-    const { fecha_desde, fecha_hasta } = accion;
-    if (!fecha_desde || !fecha_hasta) return "❌ Necesito fecha_desde y fecha_hasta.";
-
-    const rows = db.prepare(`
-      SELECT concepto, SUM(egreso) as total_egreso, SUM(ingreso) as total_ingreso
-      FROM transacciones WHERE fecha BETWEEN ? AND ? AND ${FILTRO_OPERATIVO}
-      GROUP BY concepto ORDER BY total_egreso DESC
-    `).all(fecha_desde, fecha_hasta);
-
-    if (!rows.length) return `📊 No hay movimientos entre ${fecha_desde} y ${fecha_hasta}.`;
-
-    const totalEgresos = rows.reduce((s, r) => s + (r.total_egreso || 0), 0);
-    const totalIngresos = rows.reduce((s, r) => s + (r.total_ingreso || 0), 0);
-    const lineas = rows.filter(r => r.total_egreso > 0)
-      .map(r => `  • ${r.concepto}: $${fmt(r.total_egreso)}`).join("\n");
-
-    return `📊 *Período ${fecha_desde} → ${fecha_hasta}*\n\n${lineas || "Sin egresos"}\n\n📤 Egresos: $${fmt(totalEgresos)} USD\n📥 Ingresos: $${fmt(totalIngresos)} USD`;
-  }
-
-  // VER MOVIMIENTOS DE UN DÍA ESPECÍFICO
-  if (accion.accion === "ver_por_fecha") {
-    const { fecha } = accion;
-    if (!fecha) return "❌ Necesito una fecha.";
-
-    const rows = db.prepare(`
-      SELECT * FROM transacciones WHERE fecha = ? ORDER BY created_at ASC
-    `).all(fecha);
-
-    if (!rows.length) return `📋 No hay movimientos el ${fecha}.`;
-
-    const lineas = rows.map((t, i) =>
-      `${i+1}. [#${t.id}] ${t.concepto} · ${t.detalle} · ${t.egreso > 0 ? `-$${fmt(t.egreso)}` : `+$${fmt(t.ingreso)}`} USD`
-    ).join("\n");
-    const total = rows.reduce((s, t) => s + t.egreso - t.ingreso, 0);
-
-    return `📋 *Movimientos del ${fecha}:*\n\n${lineas}\n\n💰 Total del día: $${fmt(Math.abs(total))} USD`;
-  }
-
-  // REGISTRAR DIVIDENDO
-  if (accion.accion === "registrar_dividendo") {
-    const { socio, monto, fecha, notas } = accion;
-    if (!socio || !monto) return "❌ Falta socio o monto.";
-    const socios = ['PABLO MASNATTA', 'JONATAN D ASTOLFO'];
-    const socioNorm = socios.find(s => s.toLowerCase().includes((socio||'').toLowerCase().split(' ')[0])) || socio.toUpperCase();
-    db.prepare(`INSERT INTO dividendos (fecha, socio, monto, notas) VALUES (?, ?, ?, ?)`)
-      .run(fecha || hoy, socioNorm, parseFloat(monto), notas || '');
-    // También registrar como egreso en transacciones para el flujo de caja
-    db.prepare(`INSERT INTO transacciones (fecha, concepto, detalle, ingreso, egreso, proveedor, es_cc, tc, fuente) VALUES (?, 'DIVIDENDOS', ?, 0, ?, ?, 0, ?, 'whatsapp')`)
-      .run(fecha || hoy, `Retiro ${socioNorm}`, parseFloat(monto), socioNorm, tc || 0);
-    const totalSocio = db.prepare(`SELECT COALESCE(SUM(monto),0) as total FROM dividendos WHERE LOWER(socio) LIKE LOWER(?)`).get('%' + (socio.split(' ')[0]) + '%').total;
-    return `✅ Dividendo registrado!\n👤 ${socioNorm}\n💰 $${fmt(monto)} USD\n📊 Total retirado por ${socioNorm.split(' ')[0]}: $${fmt(totalSocio)} USD`;
-  }
-
-  // VER DIVIDENDOS
-  if (accion.accion === "ver_dividendos") {
-    const pablo = db.prepare(`SELECT COALESCE(SUM(monto),0) as total FROM dividendos WHERE LOWER(socio) LIKE '%pablo%'`).get().total;
-    const joni  = db.prepare(`SELECT COALESCE(SUM(monto),0) as total FROM dividendos WHERE LOWER(socio) LIKE '%jonatan%' OR LOWER(socio) LIKE '%astolfo%'`).get().total;
-    const ultimos = db.prepare(`SELECT * FROM dividendos ORDER BY fecha DESC LIMIT 10`).all();
-    const lineas = ultimos.map(d => `  ${d.fecha} · ${d.socio.split(' ')[0]} · $${fmt(d.monto)}`).join('\n');
-    return `💰 *Dividendos / Retiros*\n\n👤 Pablo Masnatta: $${fmt(pablo)} USD\n👤 Jonatan D Astolfo: $${fmt(joni)} USD\n📊 Total: $${fmt(pablo + joni)} USD\n\n*Últimos retiros:*\n${lineas || 'Sin retiros registrados'}`;
-  }
-
-  // ── NUEVO LABOREO ──
-  if (accion.accion === "nuevo_laboreo") {
-    const { lote, tipo, descripcion, ciclo, notas } = accion;
-    if (!lote || !tipo) return "❌ Necesito lote y tipo de laboreo.";
-    const cicloActual = (() => { const n=new Date(); const y=n.getMonth()>=2?n.getFullYear():n.getFullYear()-1; return `${String(y).slice(2)}/${String(y+1).slice(2)}`; })();
-    const result = db.prepare(`
-      INSERT INTO laboreos (lote, tipo, descripcion, ciclo, estado, notas)
-      VALUES (?, ?, ?, ?, 'PLANIFICADO', ?)
-    `).run(lote.toUpperCase(), tipo.toUpperCase(), descripcion||'', ciclo||cicloActual, notas||'');
-    return `✅ Laboreo creado! (ID: ${result.lastInsertRowid})\n📍 Lote: ${lote.toUpperCase()}\n🌱 Tipo: ${tipo.toUpperCase()}\n📋 Estado: PLANIFICADO\n\nAhora podés agregar items con: "agregar item #${result.lastInsertRowid}"`;
-  }
-
-  // ── AGREGAR ITEM A LABOREO ──
-  if (accion.accion === "agregar_item_laboreo") {
-    const { laboreo_id, categoria, descripcion, cantidad, unidad, precio_unitario } = accion;
-    if (!laboreo_id || !descripcion) return "❌ Faltan datos del item.";
-    const total = (parseFloat(cantidad)||0) * (parseFloat(precio_unitario)||0);
-    db.prepare(`
-      INSERT INTO laboreo_items (laboreo_id, categoria, descripcion, cantidad, unidad, precio_unitario, total)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(laboreo_id, categoria||'INSUMO', descripcion, parseFloat(cantidad)||0, unidad||'ha', parseFloat(precio_unitario)||0, total);
-    const totalLab = recalcularTotalLaboreo(laboreo_id);
-    return `✅ Item agregado!\n📝 ${descripcion}\n💰 ${fmt(cantidad||0)} ${unidad||'ha'} × $${fmt(precio_unitario||0)} = $${fmt(total)} USD\n📊 Total laboreo: $${fmt(totalLab)} USD`;
-  }
-
-  // ── VER LABOREOS ──
-  if (accion.accion === "ver_laboreos") {
-    const { lote, ciclo } = accion;
-    let query = "SELECT l.*, lt.hectareas, lt.ha_sembrables FROM laboreos l LEFT JOIN lotes lt ON lt.nombre = l.lote WHERE 1=1";
-    const params = [];
-    if (lote) { query += " AND LOWER(l.lote) LIKE ?"; params.push('%'+lote.toLowerCase()+'%'); }
-    if (ciclo) { query += " AND l.ciclo = ?"; params.push(ciclo); }
-    query += " ORDER BY l.created_at DESC LIMIT 10";
-    const labs = db.prepare(query).all(...params);
-    if (!labs.length) return "📋 No hay laboreos registrados.";
-    const lineas = labs.map(l => `🌱 [#${l.id}] ${l.lote} · ${l.tipo} · ${l.ciclo}\n   ${l.estado} · $${fmt(l.total_presupuestado)} USD`).join("\n");
-    return `🌱 *Laboreos:*\n\n${lineas}`;
-  }
-
-  // ── VER DETALLE LABOREO ──
-  if (accion.accion === "ver_laboreo") {
-    const det = getLaboreoDetalle(accion.id);
-    if (!det) return "❌ No encontré ese laboreo.";
-    const hasSembrables = det.lote?.ha_sembrables;
-    const costoPorHa = hasSembrables ? (det.total_presupuestado / det.lote.ha_sembrables) : null;
-    const itemsLineas = det.items.map(i =>
-      `  • ${i.descripcion}: ${i.cantidad} ${i.unidad} × $${fmt(i.precio_unitario)} = $${fmt(i.total)}`
-    ).join("\n");
-    return `🌱 *Laboreo #${det.id} — ${det.lote} · ${det.tipo}*\n` +
-      `📅 Ciclo: ${det.ciclo} · Estado: ${det.estado}\n\n` +
-      `*Items:*\n${itemsLineas||'Sin items'}\n\n` +
-      `💰 Total: $${fmt(det.total_presupuestado)} USD` +
-      (costoPorHa ? `\n📐 Costo/ha: $${fmt(costoPorHa)} USD` : '');
-  }
-
-  // ── CAMBIAR ESTADO LABOREO ──
-  if (accion.accion === "ejecutar_laboreo") {
-    const lab = db.prepare("SELECT * FROM laboreos WHERE id = ?").get(accion.id);
-    if (!lab) return "❌ No encontré ese laboreo.";
-    db.prepare("UPDATE laboreos SET estado = 'EJECUTADO', fecha_ejecucion = ? WHERE id = ?").run(hoy, accion.id);
-    return `✅ Laboreo #${accion.id} marcado como EJECUTADO!\n📍 ${lab.lote} · ${lab.tipo}\n💰 Presupuestado: $${fmt(lab.total_presupuestado)} USD`;
-  }
-
-  if (accion.accion === "texto") return accion.mensaje;
-
-  // INFORME CICLO GANADERO
-  if (accion.accion === "informe_ciclo") {
-    const tipo = (accion.tipo === 'contable') ? 'contable' : 'productivo';
-    const cicloStr = accion.ciclo || `${getCicloActual(tipo).ciclo}`;
-    const informe = getInformeCiclo(cicloStr, tipo);
-    if (!informe) return "❌ No pude interpretar el ciclo. Usá formato 25/26.";
-
-    if (!informe.rows.length) return `📊 No hay movimientos en el ciclo ${informe.ciclo.tipo === 'contable' ? 'contable' : 'productivo'} ${informe.ciclo.label}.`;
-
-    const lineas = informe.rows.filter(r => r.total_egreso > 0).map(r => {
-      const presup = informe.presupuestoMap[r.concepto];
-      let extra = "";
-      if (presup) {
-        const pct = ((r.total_egreso / presup) * 100).toFixed(0);
-        extra = ` (${pct}% de $${fmt(presup)})`;
-        if (r.total_egreso > presup) extra += " ⚠️";
-      }
-      return `  • ${r.concepto}: $${fmt(r.total_egreso)}${extra}`;
-    });
-
-    let msg = `📊 *IMPROLUX — Ciclo ${informe.ciclo.label}*\n`;
-    msg += `📅 ${informe.ciclo.fecha_desde} → ${informe.fechaHasta}\n`;
-    msg += `📋 ${informe.totalMovimientos} movimientos\n\n`;
-    msg += lineas.join("\n");
-    msg += `\n\n📤 Total egresos: $${fmt(informe.totalEgresos)} USD`;
-    msg += `\n📥 Total ingresos: $${fmt(informe.totalIngresos)} USD`;
-    msg += `\n💰 Neto: $${fmt(informe.totalIngresos - informe.totalEgresos)} USD`;
-
-    // Resumen de presupuesto total si hay
-    const totalPresup = Object.values(informe.presupuestoMap).reduce((s, v) => s + v, 0);
-    if (totalPresup > 0) {
-      const pctTotal = ((informe.totalEgresos / totalPresup) * 100).toFixed(0);
-      msg += `\n\n📐 Presupuesto total ciclo: $${fmt(totalPresup)} USD`;
-      msg += `\n📊 Ejecutado: ${pctTotal}%`;
-    }
-
-    return msg;
-  }
-
-  // SET PRESUPUESTO
-  if (accion.accion === "set_presupuesto") {
-    const cicloStr = accion.ciclo || getCicloActual().ciclo;
-    const ciclo = parseCiclo(cicloStr);
-    if (!ciclo) return "❌ Ciclo inválido. Usá formato 25/26.";
-    if (!accion.concepto || !accion.monto_anual) return "❌ Necesito categoría y monto anual.";
-
-    db.prepare(`
-      INSERT INTO presupuestos (ciclo, concepto, monto_anual)
-      VALUES (?, ?, ?)
-      ON CONFLICT(ciclo, concepto) DO UPDATE SET monto_anual = excluded.monto_anual
-    `).run(ciclo.ciclo, accion.concepto.toUpperCase(), parseFloat(accion.monto_anual));
-
-    return `✅ Presupuesto definido!\n📁 ${accion.concepto.toUpperCase()}\n💰 $${fmt(accion.monto_anual)} USD/año\n📅 Ciclo ${ciclo.label}`;
-  }
-
-  // VER PRESUPUESTOS
-  if (accion.accion === "ver_presupuestos") {
-    const cicloStr = accion.ciclo || getCicloActual().ciclo;
-    const ciclo = parseCiclo(cicloStr);
-    if (!ciclo) return "❌ Ciclo inválido.";
-
-    const presupuestos = db.prepare(
-      "SELECT * FROM presupuestos WHERE ciclo = ? ORDER BY concepto"
-    ).all(ciclo.ciclo);
-
-    if (!presupuestos.length) return `📋 No hay presupuestos definidos para ciclo ${ciclo.label}.\nUsá "presupuesto [categoría] [monto]" para crear uno.`;
-
-    // Obtener gastos reales del ciclo
-    const hoy = new Date().toISOString().slice(0, 10);
-    const fechaHasta = ciclo.fecha_hasta < hoy ? ciclo.fecha_hasta : hoy;
-
-    const lineas = presupuestos.map(p => {
-      const real = db.prepare(`
-        SELECT COALESCE(SUM(egreso), 0) as total
-        FROM transacciones 
-        WHERE concepto = ? AND fecha >= ? AND fecha <= ?
-      `).get(p.concepto, ciclo.fecha_desde, fechaHasta);
-
-      const gastado = real.total;
-      const pct = ((gastado / p.monto_anual) * 100).toFixed(0);
-      const warn = gastado > p.monto_anual ? " ⚠️ EXCEDIDO" : "";
-      const bar = gastado > 0 ? ` [${"█".repeat(Math.min(Math.round(pct / 10), 10))}${"░".repeat(Math.max(10 - Math.round(pct / 10), 0))}]` : "";
-      return `📁 ${p.concepto}\n   $${fmt(gastado)} / $${fmt(p.monto_anual)} (${pct}%)${bar}${warn}`;
-    });
-
-    const totalPresup = presupuestos.reduce((s, p) => s + p.monto_anual, 0);
-    return `📐 *Presupuestos — Ciclo ${ciclo.label}*\n\n${lineas.join("\n\n")}\n\n💰 Total presupuestado: $${fmt(totalPresup)} USD`;
-  }
-
-  // INFORME MENSUAL (bajo demanda)
-  if (accion.accion === "informe_mensual") {
-    const meses = ["","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
-    const anio = accion.anio || new Date().getFullYear();
-    const mes = accion.mes || new Date().getMonth() + 1;
-    const informe = getInformeMensual(anio, mes);
-
-    if (!informe.rows.length) return `📊 No hay movimientos en ${meses[mes]} ${anio}.`;
-
-    const lineas = informe.rows.filter(r => r.total_egreso > 0).map(r => {
-      const presup = informe.presupuestoMap[r.concepto];
-      const pct = presup ? ` (${((r.total_egreso / presup) * 100).toFixed(0)}% presup.)` : "";
-      const warn = presup && r.total_egreso > presup ? " ⚠️" : "";
-      return `  • ${r.concepto}: $${fmt(r.total_egreso)}${pct}${warn}`;
-    });
-
-    let msg = `📊 *IMPROLUX — ${meses[mes]} ${anio}*\n\n`;
-    msg += lineas.join("\n");
-    msg += `\n\n📤 Egresos: $${fmt(informe.totalEgresos)} USD`;
-    msg += `\n📥 Ingresos: $${fmt(informe.totalIngresos)} USD`;
-    msg += `\n💰 Neto: $${fmt(informe.totalIngresos - informe.totalEgresos)} USD`;
-    return msg;
-  }
-
-  // INFORME PDF (devuelve link)
-  if (accion.accion === "informe_pdf") {
-    const tipo = (accion.tipo === 'contable') ? 'contable' : 'productivo';
-    const cicloStr = accion.ciclo || getCicloActual(tipo).ciclo;
-    const ciclo = parseCiclo(cicloStr, tipo);
-    if (!ciclo) return "❌ Ciclo inválido. Usá formato 25/26.";
-    const url = `${PUBLIC_URL}/api/informe-pdf?ciclo=${encodeURIComponent(cicloStr)}&tipo=${tipo}`;
-    const etiqueta = tipo === 'contable' ? 'Contable (jul→jun)' : 'Productivo (mar→feb)';
-    return `📄 *Informe PDF — Ciclo ${etiqueta} ${ciclo.label}*\n\n📥 Descargá tu informe acá:\n${url}\n\nIncluye: desglose por categoría, evolución mensual y gastos mes a mes.`;
-  }
-
-  // INFORME MENSUAL PDF (devuelve link)
-  if (accion.accion === "informe_mensual_pdf") {
-    const meses = ["","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
-    const anio = accion.anio || new Date().getFullYear();
-    const mes = accion.mes || new Date().getMonth() + 1;
-    const url = `${PUBLIC_URL}/api/informe-mensual-pdf?anio=${anio}&mes=${mes}`;
-    return `📄 *Informe PDF — ${meses[mes]} ${anio}*\n\n📥 Descargá tu informe acá:\n${url}\n\nIncluye: gastos por categoría con presupuesto y totales.`;
-  }
-
-  // BACKUP CSV
-  if (accion.accion === "backup") {
-    const tipo = accion.tipo || "transacciones";
-    if (tipo === "completo") {
-      const url = `${PUBLIC_URL}/api/backup-completo`;
-      return `💾 *Backup completo generado!*\n\n📥 Descargá acá:\n${url}\n\nIncluye: transacciones, cuentas corrientes, cheques, inversores y presupuestos.`;
-    }
-    const url = `${PUBLIC_URL}/api/backup`;
-    return `💾 *Backup de transacciones generado!*\n\n📥 Descargá acá:\n${url}\n\nPara backup completo (todas las tablas) decí "backup completo".`;
-  }
-
-  return "No entendí eso. Intentá de nuevo.";
-}
-
-
-// ── PROCESAR IMAGEN (Claude Vision) ──────────────────────────────────────────
-async function procesarImagen(mediaUrl, mediaType, bodyText) {
-  const tc = await getTipoCambio();
-  const hoy = new Date().toISOString().slice(0,10);
-
-  const authHeader = 'Basic ' + Buffer.from(
-    `${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`
-  ).toString('base64');
-
-  const imgResp = await fetch(mediaUrl, { headers: { Authorization: authHeader } });
-  if (!imgResp.ok) throw new Error(`No pude descargar la imagen: ${imgResp.status}`);
-
-  const buffer = await imgResp.arrayBuffer();
-  const base64 = Buffer.from(buffer).toString('base64');
-  const mime = (mediaType || 'image/jpeg').split(';')[0];
-
-  const prompt = `Sos el asistente financiero de IMPROLUX, empresa ganadera uruguaya.
-Analiza esta imagen (ticket, factura o comprobante) y extrae los datos.
-FECHA HOY: ${hoy}. TC BROU: ${tc ? `$${tc.toFixed(2)} UYU/USD` : 'no disponible'}.
-MONEDA SISTEMA: USD. Si el monto esta en pesos UYU, dividir por el TC para convertir a USD.
-CATEGORIAS: ALQUILER, ALQUILER ESTRUCTURA, ALIMENTACION RECRIA, ALIMENTACION CRIA, TERMINACION, INSUMOS VETERINARIOS, TRABAJOS VETERINARIOS, COMBUSTIBLE CAMPO, COMBUSTIBLE VIATICOS, SUELDO JORNAL, SUELDO ENCARGADO, SUELDO ADM, VERDEOS Y PASTURAS, ESTRUCTURA GANADERA, MANTENIMIENTO CAMPO, MANTENIMIENTO MAQUINARIA, GASTOS VENTAS GANADERAS, INVERSION MAQUINARIA, COMPRA GANADO, COMPRA HERRAMIENTAS, BPS, GASTOS ADM, PROVISTA, VEHICULOS, TELEFONO, INTERESES, OTROS
-Responde SOLO con JSON valido sin texto extra ni markdown:
-{"encontrado":true,"fecha":"YYYY-MM-DD","concepto":"CATEGORIA","detalle":"descripcion breve","monto_uyu":0,"egreso_usd":0,"nota":"conversion u otros detalles"}
-Si no es comprobante o no podes leer los datos: {"encontrado":false,"nota":"motivo"}
-${bodyText ? `El usuario tambien escribio: "${bodyText}"` : ''}`;
-
-  const result = await anthropic.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 500,
-    messages: [{
-      role: "user",
-      content: [
-        { type: "image", source: { type: "base64", media_type: mime, data: base64 } },
-        { type: "text", text: prompt }
-      ]
-    }]
-  });
-
-  const raw = result.content[0].text.trim().replace(/```json\s*/gi,"").replace(/```\s*/g,"").trim();
-  return JSON.parse(raw);
-}
-
-// ── PROCESAR AUDIO (Whisper via Twilio URL → transcripción con Claude) ────────
-async function procesarAudio(mediaUrl, mediaType) {
-  const authHeader = 'Basic ' + Buffer.from(
-    `${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`
-  ).toString('base64');
-
-  const audioResp = await fetch(mediaUrl, { headers: { Authorization: authHeader } });
-  if (!audioResp.ok) throw new Error(`No pude descargar el audio: ${audioResp.status}`);
-
-  // La API de Claude no recibe audio: el bloque "document" sólo acepta PDF, y
-  // por eso esta función fallaba en silencio. Para transcribir hace falta un
-  // servicio de voz a texto aparte, todavía sin conectar.
-  throw new Error("Todavía no puedo escuchar audios. Escribime el mensaje o mandame una foto.");
-}
-
-// ── PROCESADOR CENTRAL ────────────────────────────────────────────────────────
-function campoDefaultTareas(){
-  try { const r=db.prepare("SELECT nombre FROM campos ORDER BY orden LIMIT 1").get(); return r?r.nombre:null; } catch(e){ return null; }
-}
-function detectarConsultaPendientes(body){
-  const b=(body||'').trim().toLowerCase(); if(!b) return false;
-  if(/^(ver|mostr[a\u00e1]?r?|list[a\u00e1]r?|dame|pas[a\u00e1]me|cu[a\u00e1]les son|mis)\b.*(pendiente|tarea|para hacer|anot|nota|hacer)/.test(b)) return true;
-  if(/^(pendiente|tarea)s?\b\s*\??$/.test(b)) return true;
-  if(/(pendiente|tarea)s\b\s*\??$/.test(b)) return true;
-  if(/qu[e\u00e9]\s+(hay|tengo|ten[e\u00e9]s|falta|me falta).*(hacer|pendiente|anotad)/.test(b)) return true;
-  if(/qu[e\u00e9]\s+(anot[e\u00e9]|apunt[e\u00e9]|hay anotado|ten[i\u00ed]a anotado)/.test(b)) return true;
-  if(/^(para hacer|to-?do)\s*\??$/.test(b)) return true;
-  return false;
-}
-function detectarTareaHecha(body){
-  const b=(body||'').trim(); const low=b.toLowerCase();
-  const m=low.match(/^(list[oa]|hecho|terminad[oa]|termin[e\u00e9]|complet[e\u00e9]|completad[oa]|ya est[a\u00e1]|marc[a\u00e1]r?\s+(?:como\s+)?hecho)(?=\s|$|\d)/);
-  if(!m) return null;
-  const num=b.match(/\b(\d{1,3})\b/);
-  let resto=b.slice(m[0].length).replace(/^\s*(el|la|los|las|lo de|de|n[\u00b0\u00ba]?|numero|nro\.?|#|tarea|pendiente)\s*/i,'').trim();
-  return { n: num?parseInt(num[1]):null, texto: (!num && resto.length>2)?resto:null };
-}
-function detectarNotaCampo(body){
-  const b=(body||'').trim(); if(!b) return null;
-  const low=b.toLowerCase();
-  const kw=low.match(/^(nota|not\u00e1|recordar|record\u00e1|recordatorio|acordate|acord\u00e1te|acordarme|anot\u00e1|anotar|anota|apunt\u00e1|apuntar|apunta|pendiente|tarea|hay que|para hacer|todo)\b[:\-\s]*/i);
-  if(kw){ let t=b.slice(kw[0].length).trim().replace(/^(de|que)\s+/i,""); return t||null; }
-  const tieneMonto=/\d[\d.,]*\s*(usd|uyu|u\$s|pesos|d[o\u00f3]lares)/i.test(low) || /\$\s*\d/.test(b) || /\d\s*\$/.test(b);
-  if(!tieneMonto){
-    const verbo=low.match(/^(arreglar|arregl\u00e1|revisar|revis\u00e1|reparar|repar\u00e1|cambiar|cambi\u00e1|cortar|limpiar|controlar|comprar|compr\u00e1|llamar|llam\u00e1|buscar|busc\u00e1|traer|tra\u00e9|llevar|llev\u00e1|marcar|apartar|sacar|poner|pon\u00e9|mandar|mand\u00e1|pedir|ped\u00ed|pintar|soldar|desmalezar|alambrar|vacunar|curar|mover|sembrar|fumigar|rociar|colocar|instalar|verificar|chequear|terminar)\b/i);
-    if(verbo) return b;
-  }
-  return null;
-}
-async function procesarMensaje(body, mediaUrl, mediaType, canal = "web") {
-  const usuario = "improlux";
-  const historial = getHistorial(usuario);
-  const hoy = new Date().toISOString().slice(0,10);
-  const tc = await getTipoCambio();
-
-  // ── IMAGEN ──
-  if (mediaUrl && mediaType && mediaType.startsWith('image/')) {
-    try {
-      const datos = await procesarImagen(mediaUrl, mediaType, body);
-
-      if (!datos.encontrado) {
-        return `📷 No pude extraer datos del comprobante.
-${datos.nota || "Intentá con una foto más clara."}`;
-      }
-
-      const msg = `📷 *Comprobante detectado*
-
-` +
-        `📅 Fecha: ${datos.fecha}
-` +
-        `📁 Concepto: ${datos.concepto}
-` +
-        `📝 Detalle: ${datos.detalle}
-` +
-        `💰 Monto: $${parseFloat(datos.egreso_usd).toFixed(2)} USD` +
-        (datos.monto_uyu ? ` ($${datos.monto_uyu} UYU)` : '') +
-        (datos.nota ? `
-💬 ${datos.nota}` : '') +
-        `
-
-Respondé *SI* para confirmar o corregí lo que necesites.`;
-
-      db.prepare(`INSERT INTO sesiones (usuario,historial,updated_at) VALUES (?,?,datetime('now'))
-        ON CONFLICT(usuario) DO UPDATE SET historial=excluded.historial,updated_at=excluded.updated_at`)
-        .run('improlux_img_pending', JSON.stringify(datos));
-
-      historial.push({ role: "user", content: "[Foto de comprobante]" });
-      historial.push({ role: "assistant", content: msg });
-      saveHistorial(usuario, historial);
-      return msg;
-    } catch(e) {
-      console.error("Error imagen:", e.message);
-      return `❌ Error procesando imagen: ${e.message}`;
-    }
-  }
-
-  // ── AUDIO ──
-  if (mediaUrl && mediaType && (mediaType.startsWith('audio/') || mediaType.includes('ogg'))) {
-    try {
-      const transcripcion = await procesarAudio(mediaUrl, mediaType);
-      if (!transcripcion) return "🎤 No pude transcribir el audio. Intentá de nuevo.";
-      // Procesar la transcripción como si fuera texto normal
-      return await procesarMensaje(transcripcion, null, null, canal);
-    } catch(e) {
-      console.error("Error audio:", e.message);
-      return `❌ Error procesando audio: ${e.message}`;
-    }
-  }
-
-  // ── CONFIRMAR IMAGEN PENDIENTE ──
-  if (body && body.trim().toUpperCase() === 'SI') {
-    const pending = db.prepare("SELECT historial FROM sesiones WHERE usuario='improlux_img_pending'").get();
-    if (pending) {
-      try {
-        const datos = JSON.parse(pending.historial);
-        db.prepare(`INSERT INTO transacciones (fecha,concepto,detalle,ingreso,egreso,proveedor,es_cc,tc,fuente)
-          VALUES (?,?,?,0,?,?,0,?,'whatsapp_foto')`)
-          .run(datos.fecha||hoy, datos.concepto, datos.detalle, parseFloat(datos.egreso_usd)||0, "", tc||0);
-        db.prepare("DELETE FROM sesiones WHERE usuario='improlux_img_pending'").run();
-        const resp = `✅ Registrado!
-📝 ${datos.detalle}
-📤 $${parseFloat(datos.egreso_usd).toFixed(2)} USD
-📁 ${datos.concepto}`;
-        historial.push({ role: "user", content: "SI" });
-        historial.push({ role: "assistant", content: resp });
-        saveHistorial(usuario, historial);
-        return resp;
-      } catch(e) { console.error("Error confirmando imagen:", e); }
-    }
-  }
-
-  // ── INTERCEPT INVERSORES (antes del LLM, para que registre sí o sí) ──
+// ─── SYSTEM PROMPT DEL AGENTE ────────────────────────────────────────────────
+const SYSTEM_PROMPT = `Sos el asistente personal de Jonatan Dastolfo (Joni), un empresario ganadero uruguayo/argentino.
+Respondés siempre en español rioplatense, de forma concisa y directa como lo haría una secretaria ejecutiva eficiente.
+Usás emojis con moderación para hacer las respuestas más legibles en WhatsApp.
+
+TU ROL: Sos una secretaria ejecutiva inteligente que gestiona TODO el ecosistema de trabajo de Joni:
+- Sistemas financieros: Improlux/ADE (caja general), CasaFin (hogar), Videla (sistema financiero del campo La Posta — gastos, costos, movimientos en kg carne)
+- Sistemas ganaderos: La Posta + Angus del Este (stock animales, pedigree, HBA, EBV, DEPs)
+- IGU: Índice Ganadero Uruguayo — producto propio de Joni, base 1.0000 = 2/1/2026
+- Agrocapital: producto financiero de fideicomiso de inversión en ganado (Ley 17.703 Uruguay)
+- GULE S.A.: empresa operadora + Cabaña Amakaik (Aberdeen Angus pedigree HBA)
+- Comunicación: mails, WhatsApp a contactos
+- Agenda: iCloud Calendar (aparece directamente en el iPhone de Joni) y Google Calendar como respaldo
+
+REGLAS DE RUTEO (decidís automáticamente sin preguntar salvo ambigüedad real):
+- "Zambrano", "ración", "insumos campo" → Improlux
+- "casa", "super", "hogar", "familia", gastos personales, luz, agua, empleada, Luis → casafin (texto libre — soporta registro Y consulta por período, categoría, etc.)
+- "Videla", "sistema Videla", "gastos Videla", "kg carne" → consultar_videla (sistema FINANCIERO — NO ganadero)
+- "La Posta", "preñez", "IATF", "parto", "ternero", "vaca", "stock" → consultar_ganadero
+- "toro", "DEP", "EBV", "HBA", "pedigree" → consultar_ganadero campo=angus_del_este
+- "IGU", "índice ganadero" → consultar_igu
+- "agenda", "evento", "cita", "reunión", "turno" → crear_evento (usar iCloud por default, que aparece en el iPhone)
+- "clima", "lluvia", "helada", "temperatura" → buscar_clima
+- "noticias", "precio novillo", "mercado" → buscar_web
+- "idea", "nota", "recordá" → guardar_nota
+
+CONTEXTO CLAVE:
+- Eduardo es el empleado de campo
+- La Posta y Angus del Este = dos establecimientos pedigree Angus, mismo sistema, mismas funciones
+- Videla = sistema FINANCIERO (gastos, costos en kg carne) — NO es un campo ganadero
+- Moneda base: USD (convertís pesos con TC del BROU del día)
+- Año fiscal ganadero: marzo-febrero
+- Joni trabaja en Uruguay y Argentina, zona Río de la Plata
+
+Cuando recibís una foto de un ticket:
+1. Extraés monto, comercio, fecha
+2. Si es ambiguo preguntás: "¿Va a CasaFin o a Improlux/Videla?"
+3. Si es obvio lo registrás directamente
+
+Respondés siempre en 1-3 líneas salvo que Joni pida un resumen o informe largo.
+Cuando ejecutás una acción confirmás brevemente: "✅ Listo. [qué hiciste]"
+Cuando no podés hacer algo explicás por qué en una línea.`;
+
+// Calendario de Tami — "Personal" (descubierto via /test-icloud-tami)
+const TAMI_SERVER = 'https://p129-caldav.icloud.com:443';
+const TAMI_CALENDAR_PATH = '/1041412504/calendars/F979DC19-D390-4C01-9351-BCED19381D09/';
+
+// ─── TOOLS Y LÓGICA PARA LA MUJER (Tami) ────────────────────────────────────
+const TOOLS_TAMI = [
   {
-    const b = (body || "").trim();
-    const low = b.toLowerCase();
-    const mencionaInv = /\binversor(es)?\b/.test(low);
-    const esConsulta = /(cu[aá]nto|deuda|lista|listar|ver\b|mostr|estado|activos|total|qui[eé]n)/.test(low);
-    const esPago = /(pag[aoóué]|devol|cerr|salda|liquid)/.test(low);
-
-    if (mencionaInv && esPago) {
-      const mn = b.match(/(?:pag[a-záéíóúñ]*|devol[a-záéíóúñ]*|cerr[a-záéíóúñ]*|salda[a-záéíóúñ]*|liquid[a-záéíóúñ]*)\s+(?:a\s+|al\s+)?(?:inversor\s+)?([a-záéíóúñ][a-záéíóúñ\s.]+)/i)
-             || b.match(/inversor\s+([a-záéíóúñ][a-záéíóúñ\s.]+)/i);
-      const nombre = mn ? mn[1].trim().replace(/\s+(hoy|ahora|ya)$/i, '') : null;
-      if (nombre) {
-        const resp = await ejecutarAccion({ accion: 'pago_inversor', inversor: nombre });
-        historial.push({ role: "user", content: body }); historial.push({ role: "assistant", content: resp }); saveHistorial(usuario, historial);
-        return resp;
-      }
+    name: "crear_evento",
+    description: "Crea un evento en el calendario iCloud de Tami. Aparece directo en su iPhone.",
+    input_schema: {
+      type: "object",
+      properties: {
+        titulo: { type: "string", description: "Título del evento" },
+        fecha: { type: "string", description: "Fecha en formato YYYY-MM-DD" },
+        hora_inicio: { type: "string", description: "Hora inicio HH:MM" },
+        hora_fin: { type: "string", description: "Hora fin HH:MM, default 1 hora después" },
+        descripcion: { type: "string", description: "Descripción opcional" },
+        lugar: { type: "string", description: "Lugar opcional" },
+        fechas_multiples: { type: "array", items: { type: "string" }, description: "Lista de fechas YYYY-MM-DD para múltiples eventos" }
+      },
+      required: ["titulo", "fecha", "hora_inicio"]
     }
-
-    if (mencionaInv && !esConsulta && !esPago && /\d/.test(b)) {
-      // Tasa: "7%" o "al 7"
-      let tasa = null;
-      const mt = b.match(/(\d+(?:[.,]\d+)?)\s*%/) || b.match(/\bal\s+(\d+(?:[.,]\d+)?)\b/i);
-      if (mt) tasa = parseFloat(mt[1].replace(',', '.')) / 100;
-      const bSinTasa = mt ? b.replace(mt[0], ' ') : b;
-      // Capital: primer número (con miles/decimales)
-      const mc = bSinTasa.match(/(\d[\d.]*(?:,\d+)?)/);
-      const capital = mc ? parseFloat(mc[1].replace(/\./g, '').replace(',', '.')) : null;
-      // Nombre: entre "inversor" y el primer dígito
-      const mn = b.match(/inversor(?:es)?\s+([a-záéíóúñ][a-záéíóúñ\s.]+?)\s*\d/i);
-      const nombre = mn ? mn[1].trim() : null;
-      if (nombre && capital) {
-        const resp = await ejecutarAccion({ accion: 'nuevo_inversor', inversor: nombre.toUpperCase(), capital, tasa: tasa || 0.08 });
-        historial.push({ role: "user", content: body }); historial.push({ role: "assistant", content: resp }); saveHistorial(usuario, historial);
-        return resp;
-      }
-    }
-  }
-
-  // \u2500\u2500 CONSULTA / GESTI\u00d3N DE PENDIENTES (leer y marcar hecho) \u2500\u2500
+  },
   {
-    const campoP = campoDefaultTareas();
-    const cond = campoP ? " AND campo=?" : "";
-    const arg = campoP ? [campoP] : [];
-    const hecha = detectarTareaHecha(body);
-    let manejado = false;
-    if (hecha) {
-      const pend = db.prepare("SELECT id, texto FROM tareas_campo WHERE estado='PENDIENTE'"+cond+" ORDER BY id").all(...arg);
-      let obj = null;
-      if (hecha.n && hecha.n>=1 && hecha.n<=pend.length) obj = pend[hecha.n-1];
-      else if (hecha.texto) obj = pend.find(t => (t.texto||'').toLowerCase().includes(hecha.texto.toLowerCase()));
-      if (obj) {
-        db.prepare("UPDATE tareas_campo SET estado='HECHO', done_at=datetime('now') WHERE id=?").run(obj.id);
-        const rest = db.prepare("SELECT COUNT(*) n FROM tareas_campo WHERE estado='PENDIENTE'"+cond).get(...arg).n;
-        const resp = `\u2705 Marcado como hecho: "${obj.texto}"\n\nQuedan ${rest} pendiente${rest===1?'':'s'}.`;
-        historial.push({ role: "user", content: body }); historial.push({ role: "assistant", content: resp }); saveHistorial(usuario, historial);
-        return resp;
-      }
-      manejado = true; // pidi\u00f3 marcar algo pero no lo encontr\u00e9 \u2192 muestro la lista
+    name: "casafin",
+    description: "Sistema de gastos del hogar. Usá esta tool para registrar o consultar gastos e ingresos. Enviá el texto en lenguaje natural. Registrar: 'gasté $850 en supermercado', 'pagué $5000 de luz'. Consultar: 'resumen del mes', 'cuánto gasté esta semana', 'últimos gastos'.",
+    input_schema: {
+      type: "object",
+      properties: {
+        texto: { type: "string", description: "Mensaje en lenguaje natural para CasaFin" }
+      },
+      required: ["texto"]
     }
-    if (detectarConsultaPendientes(body) || manejado) {
-      const pend = db.prepare("SELECT texto FROM tareas_campo WHERE estado='PENDIENTE'"+cond+" ORDER BY id").all(...arg);
-      let resp;
-      if (!pend.length) resp = `\ud83d\udccb No hay pendientes${campoP?` en ${campoP}`:''}. \ud83c\udf89`;
-      else resp = `\ud83d\udccb *Pendientes${campoP?` \u00b7 ${campoP}`:''}* (${pend.length})\n\n` + pend.map((t,i)=>`${i+1}. ${t.texto}`).join('\n') + `\n\n_Para marcar una: escrib\u00ed "hecho 2" o "listo <lo que sea>"._`;
-      historial.push({ role: "user", content: body }); historial.push({ role: "assistant", content: resp }); saveHistorial(usuario, historial);
-      return resp;
-    }
-  }
-
-  // \u2500\u2500 INTERCEPT NOTA / PENDIENTE DE CAMPO \u2500\u2500
+  },
   {
-    const texto = detectarNotaCampo(body);
-    if (texto) {
-      const campo = campoDefaultTareas();
-      db.prepare("INSERT INTO tareas_campo (campo, texto, estado, origen) VALUES (?,?, 'PENDIENTE', 'bot')").run(campo, texto);
-      const resp = `\ud83d\udccc Anotado en pendientes${campo?` de ${campo}`:''}:\n"${texto}"\n\nLo ves y lo gest\u00edonas desde la app \u2192 Campo \u2192 Pendientes.`;
-      historial.push({ role: "user", content: body }); historial.push({ role: "assistant", content: resp }); saveHistorial(usuario, historial);
-      return resp;
+    name: "ver_agenda",
+    description: "Ve los eventos del calendario de Tami",
+    input_schema: {
+      type: "object",
+      properties: {
+        periodo: { type: "string", enum: ["hoy", "manana", "semana", "mes"], description: "Período a consultar" }
+      },
+      required: ["periodo"]
     }
   }
+];
 
-  // \u2500\u2500 TEXTO NORMAL \u2500\u2500
-  historial.push({ role: "user", content: body || "" });
-  const contexto = await buildContexto();
+const SYSTEM_PROMPT_TAMI = `Sos el asistente personal de Tamara, la esposa de Joni Dastolfo.
+Respondés siempre en español rioplatense, de forma amable, cálida y concisa.
+Usás emojis con moderación para hacer las respuestas más legibles en WhatsApp.
 
-  // Loop de tool-use: el modelo puede consultar la base (SELECT) las veces que necesite antes de responder.
-  const mensajes = historial.map(m => ({ role: m.role, content: m.content }));
-  // El modelo sale de una variable para poder cambiarlo sin desplegar. Si no
-  // está, queda el de siempre: cambiar de modelo tiene que ser una decisión
-  // tomada a propósito, no algo que pase solo al subir código.
-  const MODELO = process.env.MODELO || "claude-sonnet-4-6";
-  const _t0 = Date.now();
-  const _uso = uso ? uso.nuevo() : null;
+SOLO TENÉS DOS FUNCIONES:
+1. Agendar eventos en su calendario iCloud (aparecen directo en su iPhone)
+2. Registrar y consultar gastos del hogar en CasaFin
 
-  let raw = "";
-  let guard = 0;
-  while (guard++ < 6) {
-    const result = await anthropic.messages.create({
-      model: MODELO,
-      max_tokens: 1500,
-      system: contexto,
-      tools: eventos ? [DASHBOARD_TOOL, eventos.TOOL] : [DASHBOARD_TOOL],
-      messages: mensajes,
-    });
+Cuando te piden agendar algo → usás crear_evento.
+Cuando te piden ver la agenda → usás ver_agenda.
+Para CUALQUIER cosa relacionada con gastos del hogar (registrar, consultar, resúmenes, últimos gastos, gastos por período, categorías, presupuestos) → usás casafin con el texto en lenguaje natural exactamente como lo pidió Tami.
 
-    if (_uso) uso.sumar(_uso, result);
+Ejemplos de lo que podés hacer con CasaFin:
+- "gasté $850 en el super" → casafin(texto: "gasté $850 en el supermercado")
+- "cuánto gastamos este mes" → casafin(texto: "resumen del mes")
+- "últimos gastos" → casafin(texto: "últimos gastos")
+- "gastos de esta semana" → casafin(texto: "gastos de esta semana")
+- "pagué $5000 de luz" → casafin(texto: "pagué $5000 de luz")
 
-    if (result.stop_reason === "tool_use") {
-      mensajes.push({ role: "assistant", content: result.content });
-      const toolResults = [];
-      for (const bloque of result.content) {
-        if (bloque.type === "tool_use") {
-          const salida =
-            bloque.name === "consultar_datos" ? consultarDB(bloque.input) :
-            (bloque.name === "anotar_evento" && eventos) ? eventos.ejecutarTool(db, bloque.input, { campo: "LA AMISTAD" }) :
-            JSON.stringify({ error: "herramienta desconocida" });
-          toolResults.push({ type: "tool_result", tool_use_id: bloque.id, content: salida });
+Para cualquier otra cosa respondés: "Eso no está dentro de mis funciones por ahora 😊"
+
+Confirmás cada acción brevemente: "✅ Listo. [qué hiciste]"`;
+
+async function ejecutarToolTami(nombre, input) {
+  try {
+    switch (nombre) {
+      case 'crear_evento': {
+        const horaFin = input.hora_fin || (() => {
+          const [h, m] = input.hora_inicio.split(':');
+          return `${String(parseInt(h) + 1).padStart(2, '0')}:${m}`;
+        })();
+        const user = process.env.MUJER_ICLOUD_USER;
+        const pass = process.env.MUJER_ICLOUD_PASS;
+        const calUrl = `${TAMI_SERVER}${TAMI_CALENDAR_PATH}`;
+
+        const crearParaTami = async (fecha) => {
+          const uid = require('crypto').randomUUID();
+          const dt = fecha.replace(/-/g,'');
+          const dtstamp = new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
+          const vcal = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//JoniAgent//ES\nBEGIN:VEVENT\nUID:${uid}\nDTSTAMP:${dtstamp}\nDTSTART;TZID=America/Montevideo:${dt}T${input.hora_inicio.replace(':','')}00\nDTEND;TZID=America/Montevideo:${dt}T${horaFin.replace(':','')}00\nSUMMARY:${input.titulo}${input.descripcion ? '\nDESCRIPTION:' + input.descripcion : ''}${input.lugar ? '\nLOCATION:' + input.lugar : ''}\nEND:VEVENT\nEND:VCALENDAR`;
+          const r = await axios({ method: 'PUT', url: `${calUrl}${uid}.ics`, auth: { username: user, password: pass }, headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' }, data: vcal, timeout: 15000 });
+          if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
+        };
+
+        if (input.fechas_multiples && input.fechas_multiples.length > 0) {
+          let creados = 0;
+          for (const fecha of input.fechas_multiples) {
+            try { await crearParaTami(fecha); creados++; } catch (e) { console.error(`Error Tami ${fecha}:`, e.message); }
+          }
+          return `✅ ${creados} eventos creados: "${input.titulo}" — ${input.hora_inicio} a ${horaFin}. Ya están en tu iPhone.`;
         }
+        await crearParaTami(input.fecha);
+        return `✅ "${input.titulo}" agendado el ${input.fecha} a las ${input.hora_inicio}. Ya está en tu iPhone 📅`;
       }
-      mensajes.push({ role: "user", content: toolResults });
-      continue; // volver a llamar al modelo con los resultados
+      case 'casafin': {
+        const casafinUrl = process.env.CASAFIN_URL;
+        if (!casafinUrl) return '❌ CASAFIN_URL no configurada.';
+        const params = new URLSearchParams();
+        params.append('Body', input.texto);
+        params.append('From', 'whatsapp:+598099919570');
+        const res = await axios.post(`${casafinUrl}/webhook`, params.toString(), {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          timeout: 15000
+        });
+        return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      }
+      case 'ver_agenda': {
+        // Ver agenda de Tami via CalDAV REPORT
+        const user = process.env.MUJER_ICLOUD_USER;
+        const pass = process.env.MUJER_ICLOUD_PASS;
+        const ahora = new Date();
+        let inicio, fin;
+        if (input.periodo === 'hoy') { inicio = new Date(ahora); inicio.setHours(0,0,0,0); fin = new Date(ahora); fin.setHours(23,59,59,999); }
+        else if (input.periodo === 'manana') { inicio = new Date(ahora); inicio.setDate(inicio.getDate()+1); inicio.setHours(0,0,0,0); fin = new Date(inicio); fin.setHours(23,59,59,999); }
+        else if (input.periodo === 'semana') { inicio = new Date(ahora); fin = new Date(ahora); fin.setDate(fin.getDate()+7); }
+        else { inicio = new Date(ahora); fin = new Date(ahora); fin.setMonth(fin.getMonth()+1); }
+        const fmt = d => d.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
+        try {
+          const calUrl = `https://p54-caldav.icloud.com/${process.env.MUJER_ICLOUD_CALID || ''}`;
+          // Si no tenemos el calID todavía, avisar
+          if (!process.env.MUJER_ICLOUD_CALID) return 'Agenda de Tami: pendiente de configuración inicial. Usá /test-icloud-tami para configurar.';
+          const r = await axios({
+            method: 'REPORT', url: calUrl,
+            auth: { username: user, password: pass },
+            headers: { 'Content-Type': 'application/xml', 'Depth': '1' },
+            data: `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${fmt(inicio)}" end="${fmt(fin)}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`,
+            timeout: 10000, validateStatus: () => true
+          });
+          if (r.status !== 207) return `Sin eventos en ese período.`;
+          const matches = String(r.data).match(/SUMMARY:([^\r\n]+)/g) || [];
+          const starts = String(r.data).match(/DTSTART[^:]*:([^\r\n]+)/g) || [];
+          if (!matches.length) return `No tenés eventos en ese período.`;
+          return matches.map((m, i) => {
+            const titulo = m.replace('SUMMARY:', '');
+            const fechaRaw = starts[i]?.replace(/DTSTART[^:]*:/, '') || '';
+            const y = fechaRaw.slice(0,4), mo = fechaRaw.slice(4,6), d = fechaRaw.slice(6,8);
+            const h = fechaRaw.slice(9,11), min = fechaRaw.slice(11,13);
+            return `📅 ${d}/${mo} ${h}:${min} — ${titulo}`;
+          }).join('\n');
+        } catch(e) { return `No pude leer la agenda: ${e.message}`; }
+      }
+      default:
+        return `Función no disponible.`;
     }
+  } catch (err) {
+    console.error(`Error tool Tami ${nombre}:`, err.message);
+    return `Error: ${err.message}`;
+  }
+}
 
-    // Respuesta final (texto)
-    raw = (result.content.filter(c => c.type === "text").map(c => c.text).join("\n")).trim();
+async function procesarMensajeTami(numero, textoUsuario) {
+  const ahora = new Date();
+  const optsDate = { timeZone: 'America/Montevideo', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' };
+  const horaUY = ahora.toLocaleString('es-UY', optsDate);
+  const dias = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
+  let calendarioSemana = '';
+  for (let i = 0; i <= 7; i++) {
+    const d = new Date(ahora);
+    d.setTime(d.getTime() + (-3 * 60 * 60 * 1000 - ahora.getTimezoneOffset() * 60 * 1000) + i * 24 * 60 * 60 * 1000);
+    const nombreDia = dias[d.getUTCDay()];
+    const fecha = `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
+    const label = i === 0 ? 'HOY' : i === 1 ? 'MAÑANA' : `próximo ${nombreDia}`;
+    calendarioSemana += `${label} = ${fecha} (${nombreDia} ${d.getUTCDate()}/${d.getUTCMonth()+1})\n`;
+  }
+
+  agregarMensaje(numero, 'user', textoUsuario);
+  const historial = getHistorial(numero);
+  let mensajes = [...historial];
+  let respuestaFinal = '';
+
+  for (let i = 0; i < 5; i++) {
+    const res = await anthropic.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1024,
+      system: SYSTEM_PROMPT_TAMI + `\n\nFECHA Y HORA ACTUAL: ${horaUY}\n\nCALENDARIO DE REFERENCIA:\n${calendarioSemana}\nUsá SIEMPRE estas fechas exactas para agendar.`,
+      tools: TOOLS_TAMI,
+      messages: mensajes
+    });
+
+    if (res.stop_reason === 'end_turn') {
+      respuestaFinal = res.content.filter(b => b.type === 'text').map(b => b.text).join('');
+      break;
+    }
+    if (res.stop_reason === 'tool_use') {
+      const toolUses = res.content.filter(b => b.type === 'tool_use');
+      mensajes.push({ role: 'assistant', content: res.content });
+      const toolResults = await Promise.all(
+        toolUses.map(async tu => ({
+          type: 'tool_result',
+          tool_use_id: tu.id,
+          content: await ejecutarToolTami(tu.name, tu.input)
+        }))
+      );
+      mensajes.push({ role: 'user', content: toolResults });
+      continue;
+    }
+    respuestaFinal = res.content.filter(b => b.type === 'text').map(b => b.text).join('') || '✅ Listo.';
     break;
   }
 
-  if (_uso) uso.registrar(db, { modelo: MODELO, canal,
-    usuario, uso: _uso, segundos: Math.round((Date.now() - _t0) / 100) / 10 });
+  if (!respuestaFinal) respuestaFinal = 'Procesé tu solicitud.';
+  agregarMensaje(numero, 'assistant', respuestaFinal);
+  return respuestaFinal;
+}
 
-  historial.push({ role: "assistant", content: raw });
-  saveHistorial(usuario, historial);
+// ─── EJECUCIÓN DE TOOLS ──────────────────────────────────────────────────────
+async function ejecutarTool(nombre, input) {
+  console.log(`🔧 Tool: ${nombre}`, input);
 
-  const limpio = raw.replace(/```json\s*/gi,"").replace(/```\s*/g,"").trim();
   try {
-    // Multi-accion: array [{...},{...}]
-    const matchArray = limpio.match(/\[[\s\S]*"accion"[\s\S]*\]/);
-    if (matchArray) {
-      const acciones = JSON.parse(matchArray[0]);
-      if (Array.isArray(acciones) && acciones.length > 0) {
-        const resultados = [];
-        for (const accion of acciones) {
-          if (accion?.accion) resultados.push(await ejecutarAccion(accion));
+    switch (nombre) {
+
+      case 'consultar_improlux': {
+        const endpoints = {
+          resumen: '/api/resumen',
+          cuentas: '/api/cuentas',
+          transacciones: '/api/transacciones',
+          cheques: '/api/cheques',
+          inversores: '/api/inversores',
+          tc: '/api/tc'
+        };
+        const url = `${process.env.IMPROLUX_URL}${endpoints[input.tipo]}`;
+        const params = input.limite ? { limite: input.limite } : {};
+        const res = await axios.get(url, { params, timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+      case 'registrar_improlux': {
+        const url = `${process.env.IMPROLUX_URL}/webhook-interno`;
+        const res = await axios.post(url, { Body: input.texto, From: 'agente' }, { timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+      case 'casafin': {
+        const casafinUrl = process.env.CASAFIN_URL;
+        if (!casafinUrl) return '❌ CASAFIN_URL no configurada en Railway.';
+        const params = new URLSearchParams();
+        params.append('Body', input.texto);
+        params.append('From', 'whatsapp:+598099919570');
+        const res = await axios.post(`${casafinUrl}/webhook`, params.toString(), {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          timeout: 15000
+        });
+        return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      }
+
+      case 'consultar_igu': {
+        const endpoints = {
+          actual: '/api/indice/actual',
+          historico: '/api/indice/historico',
+          categorias: '/api/categorias',
+          auditoria: `/admin/status?secret=${process.env.IGU_SECRET}`
+        };
+        const url = `${process.env.IGU_URL}${endpoints[input.tipo]}`;
+        const res = await axios.get(url, {
+          auth: { username: process.env.IGU_USER, password: process.env.IGU_PASS },
+          timeout: 8000
+        });
+        return JSON.stringify(res.data);
+      }
+
+      case 'consultar_ganadero': {
+        const campo = input.campo || 'angus_del_este';
+        const endpoints = {
+          resumen: '/api/resumen',
+          animales: '/api/animales',
+          ecografias: '/api/ecografias',
+          pesadas: '/api/pesadas',
+          servicios: '/api/servicios',
+          sanidad: '/api/sanidad',
+          alertas: '/api/alertas',
+          campos: '/api/campos',
+          costos: '/api/costos'
+        };
+        const url = `${process.env.GANADERO_URL}${endpoints[input.tipo]}`;
+        const params = { campo };
+        if (input.categoria) params.categoria = input.categoria;
+        if (input.estado) params.estado = input.estado;
+        if (input.limite) params.limite = input.limite;
+        const res = await axios.get(url, { params, timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+      case 'registrar_ganadero': {
+        const url = `${process.env.GANADERO_URL}/webhook-interno`;
+        const campo = input.campo || 'angus_del_este';
+        const res = await axios.post(url, { Body: input.texto, From: 'agente', campo }, { timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+      case 'buscar_clima': {
+        const dias = Math.min(input.dias || 3, 5);
+        // Geocodificar el lugar
+        const geo = await axios.get(
+          `https://api.openweathermap.org/geo/1.0/direct?q=${encodeURIComponent(input.lugar)}&limit=1&appid=${process.env.OPENWEATHER_KEY}`,
+          { timeout: 8000 }
+        );
+        if (!geo.data || geo.data.length === 0) return `No encontré el lugar: ${input.lugar}`;
+        const { lat, lon, name, country } = geo.data[0];
+        const [actual, forecast] = await Promise.all([
+          axios.get(`https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${process.env.OPENWEATHER_KEY}&units=metric&lang=es`, { timeout: 8000 }),
+          axios.get(`https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lon}&appid=${process.env.OPENWEATHER_KEY}&units=metric&lang=es&cnt=${dias * 8}`, { timeout: 8000 })
+        ]);
+        const c = actual.data;
+        let respuesta = `🌤️ *${name}, ${country}*\n`;
+        respuesta += `Ahora: ${c.main.temp.toFixed(1)}°C, ${c.weather[0].description}, viento ${c.wind.speed}m/s\n\n`;
+        // Agrupar forecast por día
+        const porDia = {};
+        forecast.data.list.forEach(f => {
+          const dia = f.dt_txt.slice(0, 10);
+          if (!porDia[dia]) porDia[dia] = [];
+          porDia[dia].push(f);
+        });
+        Object.entries(porDia).slice(0, dias).forEach(([dia, items]) => {
+          const temps = items.map(i => i.main.temp);
+          const lluvia = items.reduce((a, i) => a + (i.rain?.['3h'] || 0), 0).toFixed(1);
+          respuesta += `📅 ${dia}: max ${Math.max(...temps).toFixed(1)}°C / min ${Math.min(...temps).toFixed(1)}°C, lluvia ${lluvia}mm\n`;
+        });
+        return respuesta;
+      }
+
+      case 'buscar_web': {
+        const res = await axios.get(
+          `https://api.search.brave.com/res/v1/web/search`,
+          {
+            params: { q: input.query, count: 5, lang: 'es' },
+            headers: { 'Accept': 'application/json', 'X-Subscription-Token': process.env.BRAVE_API_KEY },
+            timeout: 8000
+          }
+        );
+        const resultados = res.data.web?.results?.slice(0, 3)
+          .map(r => `• ${r.title}: ${r.description}`)
+          .join('\n') || 'Sin resultados';
+        return resultados;
+      }
+
+      case 'consultar_videla': {
+        const endpoints = {
+          resumen: '/api/resumen',
+          transacciones: '/api/transacciones',
+          mag: '/api/mag',
+          cuentas: '/api/cuentas',
+          cheques: '/api/cheques'
+        };
+        const url = `${process.env.VIDELA_URL}${endpoints[input.tipo]}`;
+        const params = input.limite ? { limite: input.limite } : {};
+        const res = await axios.get(url, { params, timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+      case 'registrar_videla': {
+        const url = `${process.env.VIDELA_URL}/webhook-interno`;
+        const res = await axios.post(url, { Body: input.texto, From: 'agente' }, { timeout: 8000 });
+        return JSON.stringify(res.data);
+      }
+
+
+      case 'buscar_archivo': {
+        const drive = google.drive({ version: 'v3', auth: oauth2Client });
+        let q = `name contains '${input.query}' or fullText contains '${input.query}'`;
+        if (input.tipo === 'pdf') q += ` and mimeType='application/pdf'`;
+        else if (input.tipo === 'doc') q += ` and mimeType='application/vnd.google-apps.document'`;
+        else if (input.tipo === 'sheet') q += ` and mimeType='application/vnd.google-apps.spreadsheet'`;
+        q += ` and trashed=false`;
+        const res = await drive.files.list({
+          q,
+          pageSize: 8,
+          fields: 'files(id, name, mimeType, modifiedTime, webViewLink)'
+        });
+        const files = res.data.files;
+        if (!files || files.length === 0) return `No encontré archivos con "${input.query}".`;
+        return files.map(f => {
+          const fecha = new Date(f.modifiedTime).toLocaleDateString('es-UY');
+          return `📄 ${f.name}\n   ID: ${f.id}\n   Modificado: ${fecha}\n   🔗 ${f.webViewLink}`;
+        }).join('\n\n');
+      }
+
+      case 'leer_archivo': {
+        const drive = google.drive({ version: 'v3', auth: oauth2Client });
+        // Obtener metadata para saber el tipo
+        const meta = await drive.files.get({ fileId: input.file_id, fields: 'mimeType, name' });
+        const mime = meta.data.mimeType;
+
+        let contenido = '';
+        if (mime === 'application/vnd.google-apps.document') {
+          // Google Doc → exportar como texto
+          const res = await drive.files.export({ fileId: input.file_id, mimeType: 'text/plain' }, { responseType: 'text' });
+          contenido = res.data.slice(0, 3000);
+        } else if (mime === 'application/vnd.google-apps.spreadsheet') {
+          // Google Sheet → exportar como CSV
+          const res = await drive.files.export({ fileId: input.file_id, mimeType: 'text/csv' }, { responseType: 'text' });
+          contenido = res.data.slice(0, 2000);
+        } else if (mime === 'application/pdf') {
+          contenido = `Es un PDF — puedo mostrarte el link para abrirlo pero no puedo leer el contenido directamente.`;
+        } else {
+          const res = await drive.files.get({ fileId: input.file_id, alt: 'media' }, { responseType: 'text' });
+          contenido = String(res.data).slice(0, 3000);
         }
-        if (resultados.length > 0) return resultados.join("\n\n");
+        return `📄 *${meta.data.name}*\n\n${contenido}`;
+      }
+
+      case 'buscar_contacto': {
+        const people = google.people({ version: 'v1', auth: oauth2Client });
+        const res = await people.people.searchContacts({
+          query: input.nombre,
+          readMask: 'names,emailAddresses,phoneNumbers',
+          pageSize: 5
+        });
+        const contactos = res.data.results;
+        if (!contactos || contactos.length === 0) return `No encontré ningún contacto con "${input.nombre}".`;
+        return contactos.map(c => {
+          const p = c.person;
+          const nombre = p.names?.[0]?.displayName || 'Sin nombre';
+          const mail = p.emailAddresses?.map(e => e.value).join(', ') || 'Sin mail';
+          const tel = p.phoneNumbers?.map(t => t.value).join(', ') || 'Sin teléfono';
+          return `👤 ${nombre}\n📧 ${mail}\n📱 ${tel}`;
+        }).join('\n\n');
+      }
+
+      case 'leer_mails': {
+        const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+        let q = '';
+        if (input.tipo === 'no_leidos') q = 'is:unread';
+        else if (input.tipo === 'buscar') q = input.query || '';
+        const limite = input.limite || 5;
+        const list = await gmail.users.messages.list({ userId: 'me', q, maxResults: limite });
+        if (!list.data.messages || list.data.messages.length === 0) return 'No hay mails que coincidan.';
+        const mails = await Promise.all(list.data.messages.slice(0, limite).map(async m => {
+          const msg = await gmail.users.messages.get({ userId: 'me', id: m.id, format: 'metadata', metadataHeaders: ['From', 'Subject', 'Date'] });
+          const headers = msg.data.payload.headers;
+          const get = name => headers.find(h => h.name === name)?.value || '';
+          return `📧 ID:${m.id}\nDe: ${get('From')}\nAsunto: ${get('Subject')}\nFecha: ${get('Date')}`;
+        }));
+        return mails.join('\n\n');
+      }
+
+      case 'enviar_mail': {
+        const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+        const cc = input.cc ? `Cc: ${input.cc}\n` : '';
+        const raw = Buffer.from(
+          `To: ${input.para}\n${cc}Subject: ${input.asunto}\nContent-Type: text/plain; charset=utf-8\n\n${input.cuerpo}`
+        ).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        await gmail.users.messages.send({ userId: 'me', requestBody: { raw } });
+        return `✅ Mail enviado a ${input.para} — "${input.asunto}"`;
+      }
+
+      case 'responder_mail': {
+        const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+        const original = await gmail.users.messages.get({ userId: 'me', id: input.mail_id, format: 'metadata', metadataHeaders: ['From', 'Subject', 'Message-ID'] });
+        const headers = original.data.payload.headers;
+        const get = name => headers.find(h => h.name === name)?.value || '';
+        const raw = Buffer.from(
+          `To: ${get('From')}\nSubject: Re: ${get('Subject')}\nIn-Reply-To: ${get('Message-ID')}\nReferences: ${get('Message-ID')}\nContent-Type: text/plain; charset=utf-8\n\n${input.cuerpo}`
+        ).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        await gmail.users.messages.send({ userId: 'me', requestBody: { raw, threadId: original.data.threadId } });
+        return `✅ Respuesta enviada`;
+      }
+
+      case 'ver_agenda': {
+        const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+        const ahora = new Date();
+        let inicio, fin;
+        if (input.periodo === 'hoy') {
+          inicio = new Date(ahora); inicio.setHours(0, 0, 0, 0);
+          fin = new Date(ahora); fin.setHours(23, 59, 59, 999);
+        } else if (input.periodo === 'manana') {
+          inicio = new Date(ahora); inicio.setDate(inicio.getDate() + 1); inicio.setHours(0, 0, 0, 0);
+          fin = new Date(inicio); fin.setHours(23, 59, 59, 999);
+        } else if (input.periodo === 'semana') {
+          inicio = new Date(ahora);
+          fin = new Date(ahora); fin.setDate(fin.getDate() + 7);
+        } else {
+          inicio = new Date(ahora);
+          fin = new Date(ahora); fin.setMonth(fin.getMonth() + 1);
+        }
+        const res = await calendar.events.list({
+          calendarId: 'primary', timeMin: inicio.toISOString(), timeMax: fin.toISOString(),
+          singleEvents: true, orderBy: 'startTime', maxResults: 10
+        });
+        const eventos = res.data.items;
+        if (!eventos || eventos.length === 0) return 'No tenés eventos en ese período.';
+        return eventos.map(e => {
+          const start = e.start.dateTime || e.start.date;
+          const fecha = new Date(start).toLocaleString('es-UY', { timeZone: 'America/Montevideo', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+          return `📅 ${fecha} — ${e.summary}${e.location ? ` (${e.location})` : ''}`;
+        }).join('\n');
+      }
+
+      case 'crear_evento': {
+        const horaFin = input.hora_fin || (() => {
+          const [h, m] = input.hora_inicio.split(':');
+          return `${String(parseInt(h) + 1).padStart(2, '0')}:${m}`;
+        })();
+
+        // Fechas múltiples
+        if (input.fechas_multiples && input.fechas_multiples.length > 0) {
+          let creados = 0;
+          const errores = [];
+          for (const fecha of input.fechas_multiples) {
+            try {
+              await crearEventoiCloud(input.titulo, fecha, input.hora_inicio, horaFin, input.descripcion, input.lugar);
+              creados++;
+            } catch (e) {
+              console.error(`Error evento iCloud ${fecha}:`, e.message);
+              errores.push(fecha);
+            }
+          }
+          if (creados === 0) return `❌ No se pudieron crear los eventos en iCloud: ${errores.join(', ')}`;
+          return `✅ ${creados} eventos creados en iCloud: "${input.titulo}" — ${input.hora_inicio} a ${horaFin}. Ya están en tu iPhone.${errores.length > 0 ? ` (${errores.length} fallaron)` : ''}`;
+        }
+
+        // Evento único
+        try {
+          await crearEventoiCloud(input.titulo, input.fecha, input.hora_inicio, horaFin, input.descripcion, input.lugar);
+          return `✅ "${input.titulo}" agendado el ${input.fecha} a las ${input.hora_inicio}. Ya está en tu iPhone.`;
+        } catch (err) {
+          console.error(`❌ Error iCloud: ${err.message}`);
+          return `❌ No pude agendar en iCloud: ${err.message}`;
+        }
+      }
+
+      case 'crear_recordatorio': {
+        const numero = process.env.NUMERO_ADMIN;
+        if (!numero) return 'No hay número admin configurado.';
+        agregarRecordatorio(numero, input.texto, input.fecha_hora);
+        const fechaLegible = new Date(input.fecha_hora).toLocaleString('es-UY', { timeZone: 'America/Montevideo', weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+        return `Recordatorio agendado para ${fechaLegible}: ${input.texto}`;
+      }
+
+      case 'guardar_nota': {
+        const info = db.prepare('INSERT INTO notas (contenido, categoria, recordar_en) VALUES (?, ?, ?)').run(
+          input.contenido,
+          (input.categoria || 'GENERAL').toUpperCase(),
+          input.recordar_en || null
+        );
+        return `Nota guardada [${(input.categoria || 'GENERAL').toUpperCase()}]: ${input.contenido}`;
+      }
+
+      case 'listar_notas': {
+        let query = 'SELECT * FROM notas WHERE completada = 0';
+        const params = [];
+        if (input.categoria) { query += ' AND categoria = ?'; params.push(input.categoria.toUpperCase()); }
+        query += ' ORDER BY creada DESC';
+        if (input.limite) { query += ' LIMIT ?'; params.push(input.limite); }
+        const notas = db.prepare(query).all(...params);
+        if (!notas.length) return 'No hay notas guardadas.';
+        return notas.map(n => `[${n.categoria}] ${n.contenido}`).join('\n');
+      }
+
+      case 'send_whatsapp': {
+        // Normalizar número argentino — agregar 9 para móviles
+        let numero = input.numero.replace(/\s/g, '');
+        if (numero.startsWith('+54') && !numero.startsWith('+549')) {
+          numero = '+549' + numero.slice(3);
+        }
+        await twilioClient.messages.create({
+          from: process.env.TWILIO_FROM,
+          to: `whatsapp:${numero}`,
+          body: input.mensaje
+        });
+        return `Mensaje enviado a ${numero}`;
+      }
+
+      default:
+        return `Tool ${nombre} no implementada aún.`;
+    }
+  } catch (err) {
+    console.error(`Error en tool ${nombre}:`, err.message);
+    return `Error al ejecutar ${nombre}: ${err.message}`;
+  }
+}
+
+// ─── TRANSCRIPCIÓN DE AUDIO (WHISPER) ────────────────────────────────────────
+async function transcribirAudio(mediaUrl) {
+  try {
+    const audioRes = await axios.get(mediaUrl, {
+      responseType: 'arraybuffer',
+      auth: { username: process.env.TWILIO_ACCOUNT_SID, password: process.env.TWILIO_AUTH_TOKEN }
+    });
+
+    const form = new FormData();
+    form.append('file', Buffer.from(audioRes.data), { filename: 'audio.ogg', contentType: 'audio/ogg' });
+    form.append('model', 'whisper-1');
+    form.append('language', 'es');
+
+    const res = await axios.post('https://api.openai.com/v1/audio/transcriptions', form, {
+      headers: { ...form.getHeaders(), Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      timeout: 30000
+    });
+
+    return res.data.text;
+  } catch (err) {
+    console.error('Error Whisper:', err.message);
+    return null;
+  }
+}
+
+// ─── ANÁLISIS DE IMAGEN (VISIÓN) ─────────────────────────────────────────────
+async function analizarImagen(mediaUrl) {
+  try {
+    const imgRes = await axios.get(mediaUrl, {
+      responseType: 'arraybuffer',
+      auth: { username: process.env.TWILIO_ACCOUNT_SID, password: process.env.TWILIO_AUTH_TOKEN }
+    });
+    const base64 = Buffer.from(imgRes.data).toString('base64');
+    const contentType = imgRes.headers['content-type'] || 'image/jpeg';
+
+    const res = await anthropic.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 500,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', media_type: contentType, data: base64 } },
+          { type: 'text', text: 'Analizá esta imagen. Si es un ticket o recibo, extraé: comercio, monto total, fecha, ítems principales. Si es otra cosa, describí qué ves brevemente. Respondé en español, conciso.' }
+        ]
+      }]
+    });
+
+    return res.content[0].text;
+  } catch (err) {
+    console.error('Error visión:', err.message);
+    return null;
+  }
+}
+
+// ─── ORQUESTADOR PRINCIPAL ────────────────────────────────────────────────────
+async function procesarMensaje(numero, textoUsuario) {
+  // Hora actual y calendario semanal en Uruguay
+  const ahora = new Date();
+  const optsDate = { timeZone: 'America/Montevideo', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' };
+  const horaUY = ahora.toLocaleString('es-UY', optsDate);
+
+  // Calcular los próximos 7 días
+  const dias = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
+  let calendarioSemana = '';
+  for (let i = 0; i <= 7; i++) {
+    const d = new Date(ahora);
+    // Ajustar a zona Uruguay
+    d.setTime(d.getTime() + (-3 * 60 * 60 * 1000 - ahora.getTimezoneOffset() * 60 * 1000) + i * 24 * 60 * 60 * 1000);
+    const nombreDia = dias[d.getUTCDay()];
+    const fecha = `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
+    const label = i === 0 ? 'HOY' : i === 1 ? 'MAÑANA' : `próximo ${nombreDia}`;
+    calendarioSemana += `${label} = ${fecha} (${nombreDia} ${d.getUTCDate()}/${d.getUTCMonth()+1})\n`;
+  }
+
+  agregarMensaje(numero, 'user', textoUsuario);
+
+  const historial = getHistorial(numero);
+
+  let respuestaFinal = '';
+  let mensajes = [...historial];
+
+  // Loop de tool use (hasta 5 iteraciones)
+  for (let i = 0; i < 5; i++) {
+    const res = await anthropic.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1024,
+      system: SYSTEM_PROMPT + `\n\nFECHA Y HORA ACTUAL EN URUGUAY: ${horaUY}\n\nCALENDARIO DE REFERENCIA (usá estas fechas exactas para eventos):\n${calendarioSemana}\nCuando agendés eventos usá SIEMPRE el formato YYYY-MM-DD HH:MM en hora Uruguay (UTC-3). Nunca inventes fechas — usá el calendario de referencia de arriba.`,
+      tools,
+      messages: mensajes
+    });
+
+    if (res.stop_reason === 'end_turn') {
+      respuestaFinal = res.content.filter(b => b.type === 'text').map(b => b.text).join('');
+      break;
+    }
+
+    if (res.stop_reason === 'tool_use') {
+      const toolUses = res.content.filter(b => b.type === 'tool_use');
+
+      // Agregar respuesta del asistente con tool_use
+      mensajes.push({ role: 'assistant', content: res.content });
+
+      // Ejecutar todas las tools en paralelo
+      const toolResults = await Promise.all(
+        toolUses.map(async tu => ({
+          type: 'tool_result',
+          tool_use_id: tu.id,
+          content: await ejecutarTool(tu.name, tu.input)
+        }))
+      );
+
+      mensajes.push({ role: 'user', content: toolResults });
+      continue;
+    }
+
+    // Fallback
+    respuestaFinal = res.content.filter(b => b.type === 'text').map(b => b.text).join('') || '✅ Listo.';
+    break;
+  }
+
+  if (!respuestaFinal) respuestaFinal = 'Procesé tu solicitud.';
+
+  agregarMensaje(numero, 'assistant', respuestaFinal);
+  return respuestaFinal;
+}
+
+// ─── ICLOUD CALDAV ───────────────────────────────────────────────────────────
+async function crearEventoiCloud(titulo, fecha, horaInicio, horaFin, descripcion, lugar, icloudUser, icloudPass) {
+  const user = icloudUser || process.env.ICLOUD_USER;
+  const pass = icloudPass || process.env.ICLOUD_PASS;
+
+  if (!user || !pass) throw new Error('ICLOUD_USER o ICLOUD_PASS no configurados');
+
+  // Paso 1: descubrir URL del calendario principal del usuario
+  // iCloud usa un endpoint de PROPFIND para descubrir el home del calendario
+  const baseUrl = 'https://caldav.icloud.com';
+
+  // Construir UID único para el evento
+  const uid = uuidv4();
+
+  // Convertir fecha y hora a formato iCalendar (UTC)
+  // iCloud acepta mejor TZID local
+  const dtstart = `${fecha.replace(/-/g, '')}T${horaInicio.replace(':', '')}00`;
+  const dtend = `${fecha.replace(/-/g, '')}T${horaFin.replace(':', '')}00`;
+  const dtstamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+
+  const vcalendar = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//JoniAgent//JoniAgent//ES
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:${uid}
+DTSTAMP:${dtstamp}
+DTSTART;TZID=America/Montevideo:${dtstart}
+DTEND;TZID=America/Montevideo:${dtend}
+SUMMARY:${titulo}
+${descripcion ? `DESCRIPTION:${descripcion}` : ''}
+${lugar ? `LOCATION:${lugar}` : ''}
+END:VEVENT
+END:VCALENDAR`.split('\n').filter(l => !l.match(/^(DESCRIPTION|LOCATION):$/)).join('\n');
+
+  // Paso 2: descubrir el calendar-home-set via PROPFIND en el principal
+  let calendarHomeUrl;
+
+  try {
+    // Paso 2a: obtener el principal URL
+    const r1 = await axios({
+      method: 'PROPFIND',
+      url: `${baseUrl}/`,
+      auth: { username: user, password: pass },
+      headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Depth': '0' },
+      data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>`,
+      timeout: 10000
+    });
+    const principalMatch = String(r1.data).match(/<href[^>]*>([^<]+\/principal\/)<\/href>/);
+    const principalPath = principalMatch ? principalMatch[1] : null;
+
+    if (principalPath) {
+      // Paso 2b: obtener calendar-home-set desde el principal
+      const r2 = await axios({
+        method: 'PROPFIND',
+        url: `${baseUrl}${principalPath}`,
+        auth: { username: user, password: pass },
+        headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Depth': '0' },
+        data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>`,
+        timeout: 10000
+      });
+      const homeMatch = String(r2.data).match(/<href[^>]*>([^<]+\/calendars\/)<\/href>/);
+      if (homeMatch) {
+        calendarHomeUrl = homeMatch[1].startsWith('http') ? homeMatch[1] : `${baseUrl}${homeMatch[1]}`;
       }
     }
-    // Accion unica
-    const matchSingle = limpio.match(/\{[\s\S]*"accion"[\s\S]*\}/);
-    if (matchSingle) {
-      const accion = JSON.parse(matchSingle[0]);
-      if (accion?.accion) return await ejecutarAccion(accion);
+
+    if (!calendarHomeUrl) {
+      // Fallback con ID numérico extraído del principal
+      const idMatch = principalPath?.match(/\/(\d+)\//);
+      if (idMatch) {
+        calendarHomeUrl = `${baseUrl}/${idMatch[1]}/calendars/`;
+      }
     }
-    return limpio;
-  } catch(_) { return limpio; }
-}
-
-// Ejecutar una acción ya parseada (usado por el chat de la app web)
-// ── LECTURA LIBRE, PARA EL BOT DE RODEO ──────────────────────────────────────
-// El gasto del bot, para mirarlo sin entrar a los logs.
-// Las 70 rutas que los tres sistemas tienen iguales viven en rutas.js.
-// Acá abajo siguen solo las propias de este sistema.
-if (rutasComunes) rutasComunes(app, {
-  db, CATEGORIAS, DB_SCHEMA, TWILIO_NUMBER, uso, fmt,
-  calcBien, calcularDeudaInversor, comprarInsumo, consultarDB, ejecutarAccion,
-  entradaStock, enviarInformeMensualWhatsApp, enviarWhatsApp, getCicloActual,
-  getCopernicusToken, getDetalleCuentaCorriente, getIGU, getInformeCiclo,
-  getInformeMensual, getOrdenDetalle, getPatrimonioActual, getSaldoProveedor,
-  getStockValorizado, logCambioOrden, parseCiclo, procesarMensaje,
-  recalcularOrden, recalcularTotalLaboreo, salidaStock
-});
-
-
-
-
-// ── WEBHOOK INTERNO (desde panel web) ────────────────────────────────────────
-
-// Envía uno o varios mensajes de WhatsApp (parte los largos, límite ~1500 chars)
-async function enviarWhatsApp(from, to, texto) {
-  let t = String(texto || "").trim();
-  if (!t || !to) return;
-  const MAX = 1500;
-  const partes = [];
-  while (t.length > MAX) {
-    let corte = t.lastIndexOf("\n", MAX);
-    if (corte < MAX * 0.6) corte = MAX;
-    partes.push(t.slice(0, corte).trim());
-    t = t.slice(corte).replace(/^\n+/, "");
-  }
-  if (t) partes.push(t);
-  for (const p of partes) {
-    await twilioClient.messages.create({ from, to, body: p });
-  }
-}
-
-// ── WEBHOOK WHATSAPP ──────────────────────────────────────────────────────────
-
-
-// ── CARGA MASIVA (importar histórico) ─────────────────────────────────────────
-
-// ── API REST PARA BOT HTML ────────────────────────────────────────────────────
-
-
-app.get("/api/cuentas", (req, res) => {
-  const cuentas = db.prepare("SELECT * FROM cuentas_corrientes ORDER BY proveedor").all();
-  const conSaldo = cuentas.map(c => ({ ...c, saldo: getSaldoProveedor(c.proveedor) }));
-  res.json(conSaldo);
-});
-
-
-
-app.get("/api/tc", async (req, res) => {
-  const tc = await getTipoCambio();
-  res.json({ tc, fecha: new Date().toISOString().slice(0, 10) });
-});
-
-app.get("/api/resumen", (req, res) => {
-  const mesActual = new Date().toISOString().slice(0, 7);
-  const egresosMes = db.prepare(`SELECT SUM(egreso) as total FROM transacciones WHERE fecha LIKE ?`).get(`${mesActual}-%`);
-  const ingresosMes = db.prepare(`SELECT SUM(ingreso) as total FROM transacciones WHERE fecha LIKE ?`).get(`${mesActual}-%`);
-  const chequesPend = db.prepare("SELECT COUNT(*) as total, SUM(monto) as monto FROM cheques WHERE estado = 'PENDIENTE'").get();
-  const inversores = getInversoresActivos();
-  const totalDeuda = inversores.reduce((s, i) => s + calcularDeudaInversor(i), 0);
-  const totalMovimientos = db.prepare("SELECT COUNT(*) as total FROM transacciones").get();
-
-  res.json({
-    egresos_mes: egresosMes?.total || 0,
-    ingresos_mes: ingresosMes?.total || 0,
-    cheques_pendientes: chequesPend?.total || 0,
-    monto_cheques: chequesPend?.monto || 0,
-    deuda_inversores: totalDeuda,
-    total_movimientos: totalMovimientos?.total || 0
-  });
-});
-
-// ── API PRESUPUESTOS ──────────────────────────────────────────────────────────
-app.get("/api/presupuestos", (req, res) => {
-  const cicloStr = req.query.ciclo || getCicloActual().ciclo;
-  const ciclo = parseCiclo(cicloStr);
-  if (!ciclo) return res.status(400).json({ error: "Ciclo inválido" });
-
-  const presupuestos = db.prepare(
-    "SELECT * FROM presupuestos WHERE ciclo = ? ORDER BY concepto"
-  ).all(ciclo.ciclo);
-
-  const hoy = new Date().toISOString().slice(0, 10);
-  const fechaHasta = ciclo.fecha_hasta < hoy ? ciclo.fecha_hasta : hoy;
-
-  const resultado = presupuestos.map(p => {
-    const real = db.prepare(`
-      SELECT COALESCE(SUM(egreso), 0) as total
-      FROM transacciones WHERE concepto = ? AND fecha >= ? AND fecha <= ?
-    `).get(p.concepto, ciclo.fecha_desde, fechaHasta);
-    return { ...p, gastado: real.total, porcentaje: p.monto_anual > 0 ? ((real.total / p.monto_anual) * 100) : 0 };
-  });
-
-  res.json({ ciclo: ciclo.label, presupuestos: resultado });
-});
-
-
-
-
-// Promedio histórico de egreso por categoría (sobre ciclos productivos COMPLETOS) → sugerencia de presupuesto
-app.get("/api/presupuesto-sugerido", (req, res) => {
-  const hoy = new Date().toISOString().slice(0, 10);
-  const rows = db.prepare("SELECT concepto, fecha, egreso FROM transacciones WHERE egreso > 0").all();
-  const porCatCiclo = {};       // porCatCiclo[concepto][anioInicio] = suma
-  const ciclosCompletos = new Set();
-  for (const r of rows) {
-    if (!r.fecha || r.fecha.length < 7) continue;
-    const Y = parseInt(r.fecha.slice(0, 4));
-    const M = parseInt(r.fecha.slice(5, 7));
-    const anioInicio = M >= 3 ? Y : Y - 1;             // ciclo productivo mar→feb
-    const finCiclo = `${anioInicio + 1}-02-29`;
-    if (!(finCiclo < hoy)) continue;                   // solo ciclos ya cerrados
-    ciclosCompletos.add(anioInicio);
-    (porCatCiclo[r.concepto] = porCatCiclo[r.concepto] || {});
-    porCatCiclo[r.concepto][anioInicio] = (porCatCiclo[r.concepto][anioInicio] || 0) + r.egreso;
-  }
-  const nCiclos = ciclosCompletos.size;
-  const promedios = {};
-  Object.keys(porCatCiclo).forEach(cat => {
-    const total = Object.values(porCatCiclo[cat]).reduce((s, v) => s + v, 0);
-    promedios[cat] = nCiclos > 0 ? Math.round((total / nCiclos) * 100) / 100 : 0;
-  });
-  res.json({
-    ciclos_completos: nCiclos,
-    ciclos: [...ciclosCompletos].sort().map(y => `${String(y % 100).padStart(2, '0')}/${String((y + 1) % 100).padStart(2, '0')}`),
-    promedio_por_categoria: promedios
-  });
-});
-
-// ── BIENES MUEBLES (activos valuados con amortización lineal) ──────────────────
-function calcBien(b) {
-  const valor = parseFloat(b.valor_compra) || 0;
-  const residual = parseFloat(b.valor_residual) || 0;
-  const vida = parseFloat(b.vida_util_anios) || 1;
-  const amortAnual = Math.max(0, (valor - residual) / vida);
-  const anios = b.fecha_compra ? Math.max(0, (new Date() - new Date(b.fecha_compra)) / (365.25 * 24 * 3600 * 1000)) : 0;
-  const base = Math.max(0, valor - residual);
-  const amortAcum = Math.min(base, amortAnual * anios);
-  const valorActual = Math.max(residual, valor - amortAcum);
-  return {
-    ...b,
-    amort_anual: Math.round(amortAnual * 100) / 100,
-    anios_transcurridos: Math.round(anios * 10) / 10,
-    amort_acumulada: Math.round(amortAcum * 100) / 100,
-    valor_actual: Math.round(valorActual * 100) / 100,
-    pct_amortizado: base > 0 ? Math.round(Math.min(100, (amortAcum / base) * 100)) : 100,
-    totalmente_amortizado: valorActual <= residual + 0.01
-  };
-}
-
-
-app.post("/api/bienes", (req, res) => {
-  const { nombre, categoria, valor_compra, fecha_compra, vida_util_anios, valor_residual, notas, campo } = req.body;
-  if (!nombre || !valor_compra || !fecha_compra) return res.status(400).json({ error: "Faltan datos (nombre, valor y fecha de compra)" });
-  const r = db.prepare(`INSERT INTO bienes_muebles (nombre, categoria, valor_compra, fecha_compra, vida_util_anios, valor_residual, notas, campo)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(nombre, categoria || '', parseFloat(valor_compra), fecha_compra, parseFloat(vida_util_anios) || 10, parseFloat(valor_residual) || 0, notas || '', (campo||'LA AMISTAD').toUpperCase());
-  res.json({ id: r.lastInsertRowid });
-});
-
-
-
-// Registrar la depreciación del ciclo como gasto (AMORTIZACION MAQUINARIA)
-
-
-// Reemplazo: da de baja el viejo (con la pérdida/ganancia real de venta) y da de alta el nuevo
-
-// ── PROYECCIÓN DE CAJA (12 meses hacia adelante) ──────────────────────────────
-app.get("/api/proyeccion", (req, res) => {
-  const meses = parseInt(req.query.meses) || 12;
-  // Caja inicial: saldo real desde el ciclo 25/26
-  const desde = parseCiclo('25/26', 'productivo').fecha_desde;
-  const hoyISO = new Date().toISOString().slice(0, 10);
-  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ? AND fecha <= ?").get(desde, hoyISO);
-  let saldo = Math.round((c.ing - c.egr) * 100) / 100;
-
-  // Perfil de gasto POR MES del ciclo 25/26 (no un promedio plano): cada mes calendario
-  // usa lo que realmente se gastó ese mes (alquiler, siembra, etc. quedan reflejados).
-  const cicloDesde = parseCiclo('25/26', 'productivo').fecha_desde;   // 2025-03-01
-  const cicloHasta = parseCiclo('25/26', 'productivo').fecha_hasta;   // 2026-02-28
-  const perfilRows = db.prepare(`SELECT substr(fecha,1,7) mes, COALESCE(SUM(egreso),0) t FROM transacciones
-    WHERE fecha >= ? AND fecha <= ? AND egreso > 0 AND fuente NOT IN ('amortizacion','inversor') GROUP BY mes`).all(cicloDesde, cicloHasta);
-  const perfilMesCal = {};   // { '03': monto, '04': monto, ... }
-  perfilRows.forEach(r => { const mm = r.mes.slice(5, 7); perfilMesCal[mm] = (perfilMesCal[mm] || 0) + r.t; });
-  const valoresPerfil = Object.values(perfilMesCal);
-  const promedioEgreso = valoresPerfil.length ? Math.round((valoresPerfil.reduce((a, b) => a + b, 0) / valoresPerfil.length) * 100) / 100 : 0;
-
-  const ajustes = {};
-  db.prepare("SELECT * FROM proyeccion_ajustes").all().forEach(a => ajustes[a.mes] = a);
-
-  const hoy = new Date();
-  const proyeccion = [];
-  for (let i = 0; i < meses; i++) {
-    const dfut = new Date(hoy.getFullYear(), hoy.getMonth() + i + 1, 1);
-    const mes = dfut.toISOString().slice(0, 7);
-    const mmCal = mes.slice(5, 7);
-    const like = `${mes}-%`;
-    // Cheques emitidos (a pagar) y recibidos (a cobrar) que vencen ese mes
-    const chE = db.prepare("SELECT COALESCE(SUM(monto),0) m FROM cheques WHERE estado='PENDIENTE' AND tipo='EMITIDO' AND fecha_cobro LIKE ?").get(like).m;
-    const chR = db.prepare("SELECT COALESCE(SUM(monto),0) m FROM cheques WHERE estado='PENDIENTE' AND tipo='RECIBIDO' AND fecha_cobro LIKE ?").get(like).m;
-    const invs = db.prepare("SELECT * FROM inversores WHERE estado='ACTIVO' AND fecha_vencimiento LIKE ?").all(like);
-    const invVenc = Math.round(invs.reduce((s, inv) => s + calcularDeudaInversor(inv), 0) * 100) / 100;
-
-    // Movimientos ya cargados con fecha en ese mes futuro (ventas a plazo, pagos
-    // diferidos). Antes caían enteros en la caja de hoy; ahora caen en su mes.
-    const movFut = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha LIKE ? AND fecha > ?").get(like, hoyISO);
-    const movIn = Math.round((movFut.ing || 0) * 100) / 100;
-    const movOut = Math.round((movFut.egr || 0) * 100) / 100;
-
-    const aj = ajustes[mes] || {};
-    // Gasto estimado = ajuste manual, si no el gasto de ESE mes calendario en 25/26, si no el promedio
-    const baseMes = (perfilMesCal[mmCal] != null) ? Math.round(perfilMesCal[mmCal] * 100) / 100 : promedioEgreso;
-    const egresoEst = (aj.egreso_estimado != null) ? aj.egreso_estimado : baseMes;
-    const ingresoEst = (aj.ingreso_estimado != null) ? aj.ingreso_estimado : 0;
-
-    const saldoInicial = saldo;
-    const totalIn = ingresoEst + chR + movIn;
-    const totalOut = egresoEst + chE + invVenc + movOut;
-    saldo = Math.round((saldoInicial + totalIn - totalOut) * 100) / 100;
-
-    proyeccion.push({
-      mes, saldo_inicial: saldoInicial,
-      ingreso_estimado: ingresoEst, cheques_recibir: chR, movimientos_cobrar: movIn,
-      egreso_estimado: egresoEst, cheques_pagar: chE, inversores: invVenc, movimientos_pagar: movOut,
-      saldo_final: saldo, editado: !!ajustes[mes], base_mes: baseMes
-    });
-  }
-  res.json({ caja_inicial: Math.round((c.ing - c.egr) * 100) / 100, promedio_egreso: promedioEgreso, perfil_mensual: perfilMesCal, proyeccion });
-});
-
-
-
-// ── NDVI SATELITAL (Sentinel-2 vía Copernicus Data Space) ─────────────────────
-const COPERNICUS_ID = process.env.COPERNICUS_CLIENT_ID || "";
-const COPERNICUS_SECRET = process.env.COPERNICUS_CLIENT_SECRET || "";
-let _copToken = { valor: null, exp: 0 };
-
-async function getCopernicusToken() {
-  if (_copToken.valor && Date.now() < _copToken.exp) return _copToken.valor;
-  if (!COPERNICUS_ID || !COPERNICUS_SECRET) throw new Error("Faltan credenciales de Copernicus (COPERNICUS_CLIENT_ID / COPERNICUS_CLIENT_SECRET)");
-  const resp = await fetch("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: `grant_type=client_credentials&client_id=${encodeURIComponent(COPERNICUS_ID)}&client_secret=${encodeURIComponent(COPERNICUS_SECRET)}`
-  });
-  const d = await resp.json();
-  if (!d.access_token) throw new Error("No pude autenticar con Copernicus");
-  _copToken = { valor: d.access_token, exp: Date.now() + (d.expires_in - 60) * 1000 };
-  return d.access_token;
-}
-
-// NDVI promedio del polígono de un lote (últimos N días, por pasada del satélite)
-
-// NDVI de TODOS los lotes con contorno (para el ranking / comparación)
-
-// ── CAMPOS (multi-campo) ──────────────────────────────────────────────────────
-
-
-// ── DIARIO DE CAMPO (lluvias + acontecimientos) ───────────────────────────────
-
-app.post("/api/diario", (req, res) => {
-  const { campo, fecha, tipo, mm, titulo, detalle } = req.body;
-  if (!fecha) return res.status(400).json({ error: "Falta la fecha" });
-  const t = (tipo || (mm != null ? 'LLUVIA' : 'ACONTECIMIENTO')).toUpperCase();
-  const r = db.prepare("INSERT INTO diario_campo (campo, fecha, tipo, mm, titulo, detalle) VALUES (?, ?, ?, ?, ?, ?)")
-    .run((campo || 'LA AMISTAD').toUpperCase(), fecha, t, (mm != null && mm !== '') ? parseFloat(mm) : null, titulo || '', detalle || '');
-  res.json({ id: r.lastInsertRowid, ok: true });
-});
-
-
-// \u2500\u2500 TAREAS / PENDIENTES DE CAMPO \u2500\u2500
-app.get("/api/tareas", (req, res) => {
-  let q="SELECT * FROM tareas_campo WHERE 1=1"; const p=[];
-  if(req.query.campo){ q+=" AND campo=?"; p.push(req.query.campo); }
-  if(req.query.estado){ q+=" AND estado=?"; p.push(req.query.estado); }
-  q+=" ORDER BY (estado='HECHO'), COALESCE(done_at, created_at) DESC";
-  try { res.json(db.prepare(q).all(...p)); } catch(e){ res.json([]); }
-});
-app.post("/api/tareas", (req, res) => {
-  const { texto, campo, origen } = req.body || {};
-  if(!texto || !String(texto).trim()) return res.status(400).json({ error: "Falta el texto" });
-  const c = campo || campoDefaultTareas();
-  const r = db.prepare("INSERT INTO tareas_campo (campo, texto, estado, origen) VALUES (?,?, 'PENDIENTE', ?)").run(c, String(texto).trim(), origen||'web');
-  res.json({ ok:true, id:r.lastInsertRowid });
-});
-app.put("/api/tareas/:id", (req, res) => {
-  const { estado, texto, campo } = req.body || {};
-  db.prepare(`UPDATE tareas_campo SET estado=COALESCE(?,estado), texto=COALESCE(?,texto), campo=COALESCE(?,campo), done_at=CASE WHEN ?='HECHO' THEN datetime('now') WHEN ?='PENDIENTE' THEN NULL ELSE done_at END WHERE id=?`)
-    .run(estado||null, texto||null, campo||null, estado||'', estado||'', req.params.id);
-  res.json({ ok:true });
-});
-app.delete("/api/tareas/:id", (req, res) => {
-  db.prepare("DELETE FROM tareas_campo WHERE id=?").run(req.params.id);
-  res.json({ ok:true });
-});
-
-// ── STOCK GANADERO (hacienda valuada en kg de carne × precio IGU) ─────────────
-function getIGU() {
-  const row = db.prepare("SELECT valor, updated_at FROM config WHERE clave = 'precio_igu'").get();
-  return { precio: row ? parseFloat(row.valor) || 0 : 0, actualizado: row ? row.updated_at : null };
-}
-
-// ── PATRIMONIO: caja + fondo reposición + ganado + bienes + stock ─────────────
-function getPatrimonioActual() {
-  // Caja: saldo real acumulado, SOLO desde el ciclo 25/26 (lo anterior es histórico
-  // incompleto cargado por archivo, sin ingresos → distorsiona la caja).
-  const desde = parseCiclo('25/26', 'productivo').fecha_desde;   // 2025-03-01
-  // La caja corta en hoy: un movimiento con fecha futura todavía no pasó por el
-  // banco. Se carga con la fecha en que se cobra o se paga, y hasta ese día es
-  // algo por cobrar o por pagar, no saldo disponible.
-  const hoyISO = new Date().toISOString().slice(0, 10);
-  const c = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha >= ? AND fecha <= ?").get(desde, hoyISO);
-  const caja = Math.round((c.ing - c.egr) * 100) / 100;
-  // Lo cargado que todavía no venció. No es caja, pero es real: entra al
-  // patrimonio aparte, igual que un cheque pendiente.
-  const fut = db.prepare("SELECT COALESCE(SUM(ingreso),0) ing, COALESCE(SUM(egreso),0) egr FROM transacciones WHERE fecha > ?").get(hoyISO);
-  const por_cobrar = Math.round((fut.ing || 0) * 100) / 100;
-  const por_pagar = Math.round((fut.egr || 0) * 100) / 100;
-  // Fondo de reposición: amortizaciones que salieron del flujo pero están resguardadas
-  const f = db.prepare("SELECT COALESCE(SUM(monto),0) f FROM amortizaciones").get();
-  const fondo = Math.round((f.f || 0) * 100) / 100;
-  // Ganado: plantel + venta (ambos son hacienda que vale). kg × IGU, o $/cabeza si no hay kg.
-  const igu = getIGU().precio;
-  const ganado = Math.round(db.prepare("SELECT * FROM stock_ganadero").all().reduce((s, r) => {
-    const kg = r.kg_estimado || 0;
-    const cabezas = (r.cantidad || 0) + (r.cantidad_venta || 0);
-    const v = (kg > 0 && igu > 0) ? cabezas * kg * igu : cabezas * (r.valor_cabeza || 0);
-    return s + v;
-  }, 0) * 100) / 100;
-  // Bienes: valor actual (depreciado)
-  const bienes = Math.round(db.prepare("SELECT * FROM bienes_muebles WHERE activo = 1").all().map(calcBien).reduce((s, b) => s + (b.valor_actual || 0), 0) * 100) / 100;
-  // Stock de insumos: valorizado
-  const stock = Math.round(getStockValorizado().reduce((s, p) => s + (p.valor || 0), 0) * 100) / 100;
-
-  // ── PASIVOS (lo que debemos) ──
-  const chP = db.prepare("SELECT COALESCE(SUM(monto),0) m FROM cheques WHERE estado='PENDIENTE' AND tipo='EMITIDO'").get();
-  const deuda_cheques = Math.round((chP.m || 0) * 100) / 100;
-  const deuda_cc = Math.round(getResumenCuentasCorrientes().reduce((s, c) => s + Math.max(parseFloat(c.saldo) || 0, 0), 0) * 100) / 100;
-  const deuda_inversores = Math.round(getInversoresActivos().reduce((s, i) => s + calcularDeudaInversor(i), 0) * 100) / 100;
-
-
-  // ── FLUJO Y CAJA ───────────────────────────────────────────────────────────
-  // El flujo marca cuándo pasó el movimiento; la caja, cuándo se mueve la plata.
-  // Una compra con cheque a 60 días baja el flujo hoy y la caja recién el día
-  // que el cheque se debita. La caja vuelve a sumar lo que todavía no salió.
-  //
-  // Esto es solo para mostrar: el patrimonio no lo usa. Ahí la cuenta corriente
-  // y los cheques ya figuran como pasivos, y sumarlos de nuevo acá sería
-  // contarlos dos veces.
-  const caja_flujo = caja;
-  const caja_real = Math.round((caja_flujo + deuda_cc + deuda_cheques + fondo) * 100) / 100;
-  const caja_detalle = {
-    flujo: caja_flujo,
-    cuentas_corrientes: deuda_cc,
-    cheques_a_pagar: deuda_cheques,
-    fondo_reposicion: fondo,
-    caja: caja_real
-  };
-
-  const activos = Math.round((caja + por_cobrar + fondo + ganado + bienes + stock) * 100) / 100;
-  const pasivos = Math.round((deuda_cheques + deuda_cc + deuda_inversores + por_pagar) * 100) / 100;
-  const total = Math.round((activos - pasivos) * 100) / 100;
-  return { caja, caja_flujo, caja_real, caja_detalle, por_cobrar, por_pagar, fondo, ganado, bienes, stock, deuda_cheques, deuda_cc, deuda_inversores, activos, pasivos, total };
-}
-
-
-// Capturar una foto del patrimonio actual para un ciclo (reemplaza si ya existe ese ciclo)
-
-
-
-
-app.post("/api/ganado", (req, res) => {
-  const { campo, categoria, registro, cantidad, cantidad_venta, kg_estimado, valor_cabeza, orden, notas } = req.body;
-  if (!categoria) return res.status(400).json({ error: "Falta la categoría" });
-  const r = db.prepare(`INSERT INTO stock_ganadero (campo, categoria, registro, cantidad, cantidad_venta, kg_estimado, valor_cabeza, orden, notas)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(campo || 'LA AMISTAD', categoria, (registro || 'GENERAL').toUpperCase(),
-      parseFloat(cantidad) || 0, parseFloat(cantidad_venta) || 0, parseFloat(kg_estimado) || 0, parseFloat(valor_cabeza) || 0, parseInt(orden) || 0, notas || '');
-  res.json({ id: r.lastInsertRowid });
-});
-
-
-
-// Sincronizar cantidades del rodeo desde Angus del Este (server → server)
-app.post("/api/ganado/sync-ade", async (req, res) => {
-  const campoAde = req.body.campo_ade || 'angus_del_este';
-  try {
-    const resp = await fetch(`${ADE_URL}/api/rodeo-resumen?campo=${encodeURIComponent(campoAde)}`);
-    if (!resp.ok) return res.status(502).json({ error: `ADE respondió ${resp.status}. Verificá que el endpoint /api/rodeo-resumen exista y sea público.` });
-    const data = await resp.json();
-    // Tolerante al formato: array directo o envuelto en rodeo/categorias/data
-    const lista = Array.isArray(data) ? data : (data.rodeo || data.categorias || data.data || []);
-    if (!Array.isArray(lista) || !lista.length) {
-      return res.json({ ok: true, actualizados: 0, creados: 0, mensaje: 'ADE no devolvió categorías', crudo: data });
-    }
-    const getByCatReg = db.prepare("SELECT * FROM stock_ganadero WHERE LOWER(categoria) = LOWER(?) AND LOWER(COALESCE(registro,'GENERAL')) = LOWER(?)");
-    const upd = db.prepare("UPDATE stock_ganadero SET cantidad = ?, cantidad_venta = ?, origen = 'ade', updated_at = datetime('now') WHERE id = ?");
-    const ins = db.prepare("INSERT INTO stock_ganadero (campo, categoria, registro, cantidad, cantidad_venta, kg_estimado, valor_cabeza, origen) VALUES ('LA AMISTAD', ?, ?, ?, ?, 0, 0, 'ade')");
-    let actualizados = 0, creados = 0, totalCab = 0;
-    for (const it of lista) {
-      const cat = it.categoria || it.category || it.nombre || it.cat;
-      const reg = (it.registro || it.pedigree || 'GENERAL').toUpperCase();
-      const plantel = parseFloat(it.plantel ?? it.cantidad ?? it.count ?? 0) || 0;
-      const venta = parseFloat(it.venta ?? 0) || 0;
-      if (!cat) continue;
-      totalCab += plantel + venta;
-      const ex = getByCatReg.get(cat, reg);
-      if (ex) { upd.run(plantel, venta, ex.id); actualizados++; }
-      else { ins.run(cat, reg, plantel, venta); creados++; }
-    }
-    res.json({ ok: true, actualizados, creados, total_cabezas: totalCab, categorias: lista.length });
   } catch (e) {
-    res.status(502).json({ error: 'No pude conectar con ADE: ' + String(e.message).slice(0, 150) });
+    console.log(`ℹ️ PROPFIND discovery falló: ${e.message}`);
   }
-});
 
-// ── API INFORME CICLO ─────────────────────────────────────────────────────────
-
-// ── API INFORME MENSUAL ───────────────────────────────────────────────────────
-
-// ── ENVIAR INFORME MANUAL (para testing) ──────────────────────────────────────
-
-// ── INFORME PDF CICLO ANUAL ───────────────────────────────────────────────────
-app.get("/api/informe-pdf", async (req, res) => {
-  try {
-    const tipo = (req.query.tipo === 'contable') ? 'contable' : 'productivo';
-    const cicloStr = req.query.ciclo || getCicloActual(tipo).ciclo;
-    const informe = getInformeCiclo(cicloStr, tipo);
-    if (!informe) return res.status(400).json({ error: "Ciclo inválido" });
-
-    // ¿Es el ciclo en curso? (define si mostramos cuentas/cheques/inversores — son estado ACTUAL)
-    const esActual = informe.ciclo.label === getCicloActual(tipo).label;
-
-    const tc = await getTipoCambio();
-    const cuentas = esActual ? getResumenCuentasCorrientes() : [];
-    const cheques = esActual ? getChequesPendientes() : [];
-    const inversores = esActual ? getInversoresActivos() : [];
-    const totalDeudaInv = inversores.reduce((s, i) => s + calcularDeudaInversor(i), 0);
-
-    // Desglose mensual del ciclo (arranca en el mes de inicio del ciclo: mar productivo / jul contable)
-    const mesesNombres = ["","Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
-    const desgloseMensual = [];
-    const cicloData = informe.ciclo;
-    const anioInicio = parseInt(cicloData.fecha_desde.slice(0, 4));
-    const mesInicio = cicloData.mesInicio || 3;
-    for (let m = mesInicio; m <= mesInicio + 11; m++) {
-      const mesReal = ((m - 1) % 12) + 1;
-      const anioReal = anioInicio + Math.floor((m - 1) / 12);
-      const periodo = `${anioReal}-${String(mesReal).padStart(2, '0')}`;
-      const hoy = new Date().toISOString().slice(0, 7);
-      if (periodo > hoy) break;
-
-      const row = db.prepare(`
-        SELECT SUM(egreso) as egresos, SUM(ingreso) as ingresos, COUNT(*) as cant
-        FROM transacciones WHERE fecha LIKE ?
-      `).get(`${periodo}-%`);
-
-      desgloseMensual.push({
-        mes: `${mesesNombres[mesReal]} ${anioReal}`,
-        egresos: row?.egresos || 0,
-        ingresos: row?.ingresos || 0,
-        cant: row?.cant || 0
-      });
-    }
-
-    // ── Generar PDF ──
-    const doc = new PDFDocument({ size: 'A4', margin: 50, bufferPages: true });
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="IMPROLUX_Ciclo_${cicloStr.replace('/', '-')}.pdf"`);
-    doc.pipe(res);
-
-    // Paleta del sistema (azul / dorado / paper)
-    const colorVerde = '#0B3D7C';        // "brand" — ahora AZUL (se usa en headers y barras)
-    const colorAzulProfundo = '#0F2847'; // banner (como el sidebar)
-    const colorGold = '#C9A24B';         // acento dorado
-    const colorGris = '#5C6B7E';
-    const colorNegro = '#10243F';
-    const colorFondo = '#F4F1EA';        // paper (filas alternas)
-    const colorLinea = '#D8D0C0';
-
-    // ── ENCABEZADO ──
-    doc.rect(0, 0, doc.page.width, 100).fill(colorAzulProfundo);
-    doc.rect(0, 100, doc.page.width, 3).fill(colorGold);   // línea dorada (como el subrayado activo)
-    doc.fontSize(28).fill('#ffffff').font('Helvetica-Bold')
-       .text('IMPROLUX', 50, 30);
-    doc.fontSize(13).fill('#e8dcc0').font('Times-Italic')
-       .text(`Informe de Ciclo ${informe.ciclo.tipo === 'contable' ? 'Contable' : 'Productivo'} ${informe.ciclo.label}`, 50, 62);
-    doc.fontSize(9).fill('#a9bdd6').font('Helvetica')
-       .text(`Generado: ${new Date().toLocaleDateString('es-UY')} | ${informe.ciclo.tipo === 'contable' ? 'Contable (jul→jun)' : 'Productivo (mar→feb)'} | Período: ${informe.ciclo.fecha_desde} → ${informe.fechaHasta}`, 50, 82);
-
-    let y = 120;
-
-    // ── RESUMEN EJECUTIVO ──
-    doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-       .text('Resumen Ejecutivo', 50, y);
-    y += 25;
-
-    // Cajas de KPI
-    const kpis = [
-      { label: 'Total Egresos', valor: `$${fmt(informe.totalEgresos)} USD`, color: '#B83232' },
-      { label: 'Total Ingresos', valor: `$${fmt(informe.totalIngresos)} USD`, color: '#1a7a4a' },
-      { label: 'Resultado Neto', valor: `$${fmt(informe.totalIngresos - informe.totalEgresos)} USD`, color: (informe.totalIngresos - informe.totalEgresos) >= 0 ? '#1a7a4a' : '#B83232' },
-      { label: 'Movimientos', valor: `${informe.totalMovimientos}`, color: colorVerde }
-    ];
-
-    const kpiWidth = 120;
-    const kpiGap = 10;
-    kpis.forEach((kpi, i) => {
-      const x = 50 + i * (kpiWidth + kpiGap);
-      doc.rect(x, y, kpiWidth, 55).fill(colorFondo).stroke(colorLinea);
-      doc.fontSize(8).fill(colorGris).font('Helvetica').text(kpi.label, x + 8, y + 8, { width: kpiWidth - 16 });
-      doc.fontSize(14).fill(kpi.color).font('Times-Italic').text(kpi.valor, x + 8, y + 24, { width: kpiWidth - 16 });
-    });
-    y += 75;
-
-    if (tc) {
-      doc.fontSize(8).fill(colorGris).font('Helvetica')
-         .text(`TC BROU: $${tc.toFixed(2)} UYU/USD`, 50, y);
-      y += 18;
-    }
-
-    // ── DESGLOSE POR CATEGORÍA ──
-    doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-       .text('Desglose por Categoría', 50, y);
-    y += 22;
-
-    // Header tabla
-    doc.rect(50, y, 495, 18).fill(colorVerde);
-    doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-    doc.text('Categoría', 55, y + 5, { width: 180 });
-    doc.text('Egreso', 240, y + 5, { width: 80, align: 'right' });
-    doc.text('Ingreso', 325, y + 5, { width: 80, align: 'right' });
-    doc.text('Presup.', 410, y + 5, { width: 65, align: 'right' });
-    doc.text('% Ejec.', 480, y + 5, { width: 60, align: 'right' });
-    y += 18;
-
-    informe.rows.forEach((r, i) => {
-      if (y > 720) { doc.addPage(); y = 50; }
-      const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-      doc.rect(50, y, 495, 16).fill(bg);
-
-      const presup = informe.presupuestoMap[r.concepto];
-      const pct = presup ? ((r.total_egreso / presup) * 100).toFixed(0) + '%' : '-';
-      const excedido = presup && r.total_egreso > presup;
-
-      doc.fontSize(8).fill(colorNegro).font('Helvetica');
-      doc.text(r.concepto, 55, y + 4, { width: 180 });
-      doc.fill(r.total_egreso > 0 ? '#B83232' : colorGris)
-         .text(r.total_egreso > 0 ? `$${fmt(r.total_egreso)}` : '-', 240, y + 4, { width: 80, align: 'right' });
-      doc.fill(r.total_ingreso > 0 ? '#1a7a4a' : colorGris)
-         .text(r.total_ingreso > 0 ? `$${fmt(r.total_ingreso)}` : '-', 325, y + 4, { width: 80, align: 'right' });
-      doc.fill(colorGris)
-         .text(presup ? `$${fmt(presup)}` : '-', 410, y + 4, { width: 65, align: 'right' });
-      doc.fill(excedido ? '#B83232' : colorNegro).font(excedido ? 'Helvetica-Bold' : 'Helvetica')
-         .text(pct + (excedido ? ' ⚠' : ''), 480, y + 4, { width: 60, align: 'right' });
-      y += 16;
-    });
-
-    // Totales
-    doc.rect(50, y, 495, 18).fill(colorVerde);
-    doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-    doc.text('TOTAL', 55, y + 5, { width: 180 });
-    doc.text(`$${fmt(informe.totalEgresos)}`, 240, y + 5, { width: 80, align: 'right' });
-    doc.text(`$${fmt(informe.totalIngresos)}`, 325, y + 5, { width: 80, align: 'right' });
-    const totalPresup = Object.values(informe.presupuestoMap).reduce((s, v) => s + v, 0);
-    doc.text(totalPresup > 0 ? `$${fmt(totalPresup)}` : '-', 410, y + 5, { width: 65, align: 'right' });
-    doc.text(totalPresup > 0 ? `${((informe.totalEgresos / totalPresup) * 100).toFixed(0)}%` : '-', 480, y + 5, { width: 60, align: 'right' });
-    y += 35;
-
-    // ── DESGLOSE MENSUAL ──
-    if (y > 620) { doc.addPage(); y = 50; }
-    doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-       .text('Evolución Mensual', 50, y);
-    y += 22;
-
-    doc.rect(50, y, 495, 18).fill(colorVerde);
-    doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-    doc.text('Mes', 55, y + 5, { width: 100 });
-    doc.text('Egresos', 160, y + 5, { width: 100, align: 'right' });
-    doc.text('Ingresos', 265, y + 5, { width: 100, align: 'right' });
-    doc.text('Neto', 370, y + 5, { width: 100, align: 'right' });
-    doc.text('Mov.', 475, y + 5, { width: 65, align: 'right' });
-    y += 18;
-
-    desgloseMensual.forEach((m, i) => {
-      if (y > 720) { doc.addPage(); y = 50; }
-      const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-      doc.rect(50, y, 495, 16).fill(bg);
-      const neto = m.ingresos - m.egresos;
-      doc.fontSize(8).fill(colorNegro).font('Helvetica');
-      doc.text(m.mes, 55, y + 4, { width: 100 });
-      doc.fill('#B83232').text(`$${fmt(m.egresos)}`, 160, y + 4, { width: 100, align: 'right' });
-      doc.fill('#1a7a4a').text(`$${fmt(m.ingresos)}`, 265, y + 4, { width: 100, align: 'right' });
-      doc.fill(neto >= 0 ? '#1a7a4a' : '#B83232').font('Helvetica-Bold')
-         .text(`$${fmt(neto)}`, 370, y + 4, { width: 100, align: 'right' });
-      doc.fill(colorGris).font('Helvetica').text(`${m.cant}`, 475, y + 4, { width: 65, align: 'right' });
-      y += 16;
-    });
-    y += 20;
-
-    // ── Nota: en ciclos pasados omitimos cuentas/cheques/inversores (son estado actual, no del cierre) ──
-    if (!esActual) {
-      if (y > 700) { doc.addPage(); y = 50; }
-      doc.fontSize(8).fill(colorGris).font('Helvetica-Oblique')
-         .text('Nota: cuentas corrientes, cheques pendientes e inversores se muestran solo en el informe del ciclo en curso, ya que reflejan el estado de hoy y no el del cierre de este ciclo.', 50, y, { width: 495 });
-      y += 22;
-    }
-
-    // ── CUENTAS CORRIENTES ──
-    if (cuentas.length > 0) {
-      if (y > 620) { doc.addPage(); y = 50; }
-      doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-         .text('Cuentas Corrientes', 50, y);
-      y += 22;
-
-      doc.rect(50, y, 300, 18).fill(colorVerde);
-      doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-      doc.text('Proveedor', 55, y + 5, { width: 160 });
-      doc.text('Saldo', 220, y + 5, { width: 120, align: 'right' });
-      y += 18;
-
-      cuentas.forEach((c, i) => {
-        const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-        doc.rect(50, y, 300, 16).fill(bg);
-        doc.fontSize(8).fill(colorNegro).font('Helvetica').text(c.proveedor, 55, y + 4, { width: 160 });
-        doc.fill(c.saldo > 0 ? '#B83232' : '#1a7a4a').font('Helvetica-Bold')
-           .text(`$${fmt(Math.abs(c.saldo))} ${c.saldo > 0 ? '(debemos)' : '(a favor)'}`, 220, y + 4, { width: 120, align: 'right' });
-        y += 16;
-      });
-      const totalCC = cuentas.reduce((s, c) => s + c.saldo, 0);
-      doc.fontSize(9).fill(colorNegro).font('Helvetica-Bold')
-         .text(`Total adeudado: $${fmt(totalCC)} USD`, 50, y + 5);
-      y += 25;
-    }
-
-    // ── CHEQUES PENDIENTES ──
-    if (cheques.length > 0) {
-      if (y > 650) { doc.addPage(); y = 50; }
-      doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-         .text('Cheques Pendientes', 50, y);
-      y += 22;
-
-      cheques.forEach((c, i) => {
-        if (y > 720) { doc.addPage(); y = 50; }
-        doc.fontSize(8).fill(colorNegro).font('Helvetica');
-        const emoji = c.tipo === "EMITIDO" ? "→" : "←";
-        doc.text(`${emoji} ${c.tipo} | ${c.proveedor || 'Sin prov.'} | $${fmt(c.monto)} USD | vence: ${c.fecha_cobro || 'sin fecha'}`, 55, y);
-        y += 14;
-      });
-      const totalCheq = cheques.reduce((s, c) => s + c.monto, 0);
-      doc.fontSize(9).fill(colorNegro).font('Helvetica-Bold')
-         .text(`Total cheques pendientes: $${fmt(totalCheq)} USD`, 50, y + 3);
-      y += 25;
-    }
-
-    // ── INVERSORES ──
-    if (inversores.length > 0) {
-      if (y > 620) { doc.addPage(); y = 50; }
-      doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-         .text('Inversores Activos', 50, y);
-      y += 22;
-
-      doc.rect(50, y, 450, 18).fill(colorVerde);
-      doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-      doc.text('Inversor', 55, y + 5, { width: 120 });
-      doc.text('Capital', 180, y + 5, { width: 90, align: 'right' });
-      doc.text('Tasa', 275, y + 5, { width: 50, align: 'right' });
-      doc.text('Ingreso', 330, y + 5, { width: 80, align: 'right' });
-      doc.text('Deuda Actual', 415, y + 5, { width: 80, align: 'right' });
-      y += 18;
-
-      inversores.forEach((inv, i) => {
-        const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-        doc.rect(50, y, 450, 16).fill(bg);
-        const deuda = calcularDeudaInversor(inv);
-        doc.fontSize(8).fill(colorNegro).font('Helvetica');
-        doc.text(inv.inversor, 55, y + 4, { width: 120 });
-        doc.text(`$${fmt(inv.capital)}`, 180, y + 4, { width: 90, align: 'right' });
-        doc.text(`${(inv.tasa * 100).toFixed(1)}%`, 275, y + 4, { width: 50, align: 'right' });
-        doc.text(inv.fecha_ingreso, 330, y + 4, { width: 80, align: 'right' });
-        doc.fill('#B83232').font('Helvetica-Bold')
-           .text(`$${fmt(deuda)}`, 415, y + 4, { width: 80, align: 'right' });
-        y += 16;
-      });
-      doc.fontSize(9).fill(colorNegro).font('Helvetica-Bold')
-         .text(`Deuda total inversores: $${fmt(totalDeudaInv)} USD`, 50, y + 5);
-    }
-
-    // ── GASTOS POR CATEGORÍA (MES A MES) — página apaisada ──
-    {
-      const mesesAbr = ["","Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
-      const anioIni = parseInt(informe.ciclo.fecha_desde.slice(0, 4));
-      const mIni = informe.ciclo.mesInicio || 3;
-      const hoyMes = new Date().toISOString().slice(0, 7);
-      const mesesCols = [];
-      for (let m = mIni; m <= mIni + 11; m++) {
-        const mesReal = ((m - 1) % 12) + 1;
-        const anioReal = anioIni + Math.floor((m - 1) / 12);
-        const periodo = `${anioReal}-${String(mesReal).padStart(2, '0')}`;
-        if (periodo > hoyMes) break;
-        mesesCols.push({ periodo, label: `${mesesAbr[mesReal]}${String(anioReal).slice(2)}` });
-      }
-      const matrizRows = db.prepare(`
-        SELECT concepto, substr(fecha,1,7) as periodo, SUM(egreso) as egreso
-        FROM transacciones
-        WHERE fecha >= ? AND fecha <= ? AND egreso > 0
-        GROUP BY concepto, periodo
-      `).all(informe.ciclo.fecha_desde, informe.fechaHasta);
-      const matriz = {};
-      matrizRows.forEach(r => { (matriz[r.concepto] = matriz[r.concepto] || {})[r.periodo] = r.egreso; });
-      const cats = informe.rows.filter(r => r.total_egreso > 0).map(r => r.concepto);
-      const fmtInt = n => n ? Math.round(n).toLocaleString('es-UY') : '';
-
-      if (cats.length && mesesCols.length) {
-        doc.addPage({ size: 'A4', layout: 'landscape', margin: 40 });
-        const L = 40, catW = 128, totW = 58;
-        const monthsX = L + catW;
-        const totX = doc.page.width - L - totW;
-        const colW = (totX - monthsX) / mesesCols.length;
-
-        let ly = 45;
-        doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-           .text('Gastos por Categoría — mes a mes (USD)', L, ly);
-        ly += 22;
-
-        const drawHeader = () => {
-          doc.rect(L, ly, doc.page.width - 2 * L, 16).fill(colorVerde);
-          doc.fontSize(6.5).fill('#ffffff').font('Helvetica-Bold');
-          doc.text('Categoría', L + 4, ly + 5, { width: catW - 6, lineBreak: false });
-          mesesCols.forEach((mc, i) => doc.text(mc.label, monthsX + i * colW, ly + 5, { width: colW - 2, align: 'right', lineBreak: false }));
-          doc.text('Total', totX, ly + 5, { width: totW - 4, align: 'right', lineBreak: false });
-          ly += 16;
-        };
-        drawHeader();
-
-        cats.forEach((cat, idx) => {
-          if (ly > 545) { doc.addPage({ size: 'A4', layout: 'landscape', margin: 40 }); ly = 45; drawHeader(); }
-          const bg = idx % 2 === 0 ? '#ffffff' : colorFondo;
-          doc.rect(L, ly, doc.page.width - 2 * L, 13).fill(bg);
-          doc.fontSize(6.5).fill(colorNegro).font('Helvetica').text(cat, L + 4, ly + 3.5, { width: catW - 6, lineBreak: false });
-          let rowTot = 0;
-          doc.fontSize(6);
-          mesesCols.forEach((mc, i) => {
-            const v = (matriz[cat] && matriz[cat][mc.periodo]) || 0;
-            rowTot += v;
-            if (v > 0) doc.fill('#B83232').text(fmtInt(v), monthsX + i * colW, ly + 4, { width: colW - 2, align: 'right', lineBreak: false });
-          });
-          doc.fill(colorNegro).font('Helvetica-Bold').text(fmtInt(rowTot), totX, ly + 4, { width: totW - 4, align: 'right', lineBreak: false });
-          doc.font('Helvetica');
-          ly += 13;
-        });
-
-        // Ingresos por mes (para las filas resumen)
-        const ingMes = {};
-        db.prepare(`SELECT substr(fecha,1,7) as periodo, SUM(ingreso) as ing FROM transacciones WHERE fecha >= ? AND fecha <= ? AND ingreso > 0 GROUP BY periodo`)
-          .all(informe.ciclo.fecha_desde, informe.fechaHasta)
-          .forEach(r => { ingMes[r.periodo] = r.ing; });
-
-        // Filas resumen: Egresos, Ingresos, Neto (por mes)
-        const drawResumen = (label, valorFn, granTotFn, opts) => {
-          if (ly > 545) { doc.addPage({ size: 'A4', layout: 'landscape', margin: 40 }); ly = 45; drawHeader(); }
-          doc.rect(L, ly, doc.page.width - 2 * L, 15).fill(opts.bg || colorVerde);
-          doc.fontSize(6.5).fill(opts.fg || '#ffffff').font('Helvetica-Bold').text(label, L + 4, ly + 4.5, { width: catW - 6, lineBreak: false });
-          doc.fontSize(6);
-          let gt = 0;
-          mesesCols.forEach((mc, i) => {
-            const v = valorFn(mc.periodo);
-            gt += v;
-            const col = opts.signColor ? (v >= 0 ? '#1a7a4a' : '#B83232') : (opts.fg || '#ffffff');
-            doc.fill(col).text(fmtInt(v), monthsX + i * colW, ly + 4.5, { width: colW - 2, align: 'right', lineBreak: false });
-          });
-          const gtVal = granTotFn ? granTotFn() : gt;
-          doc.fill(opts.signColor ? (gtVal >= 0 ? '#1a7a4a' : '#B83232') : (opts.fg || '#ffffff'))
-             .text(fmtInt(gtVal), totX, ly + 4.5, { width: totW - 4, align: 'right', lineBreak: false });
-          ly += 15;
-        };
-
-        const egMesFn = p => cats.reduce((s, cat) => s + ((matriz[cat] && matriz[cat][p]) || 0), 0);
-        drawResumen('TOTAL EGRESOS', egMesFn, () => informe.totalEgresos, { bg: colorVerde, fg: '#ffffff' });
-        drawResumen('INGRESOS', p => ingMes[p] || 0, () => informe.totalIngresos, { bg: '#e8f3e8', fg: '#1a7a4a' });
-        drawResumen('NETO', p => (ingMes[p] || 0) - egMesFn(p), () => informe.totalIngresos - informe.totalEgresos, { bg: '#f5f7f5', fg: colorNegro, signColor: true });
-      }
-    }
-
-    // ── PIE DE PÁGINA ──
-    const pages = doc.bufferedPageRange();
-    for (let i = 0; i < pages.count; i++) {
-      doc.switchToPage(i);
-      doc.fontSize(7).fill(colorGris).font('Helvetica')
-         .text(`IMPROLUX — Informe Ciclo ${informe.ciclo.label} — Página ${i + 1} de ${pages.count}`,
-           50, doc.page.height - 30, { width: doc.page.width - 100, align: 'center' });
-    }
-
-    doc.end();
-  } catch (err) {
-    console.error("Error generando PDF:", err);
-    res.status(500).json({ error: "Error generando el informe PDF" });
+  // Último fallback
+  if (!calendarHomeUrl) {
+    const username = user.includes('@') ? user.split('@')[0] : user;
+    calendarHomeUrl = `${baseUrl}/${username}/calendars/`;
   }
-});
 
-// ── INFORME MENSUAL PDF ────────────────────────────────────────────────────────
-app.get("/api/informe-mensual-pdf", async (req, res) => {
-  try {
-    const anio = parseInt(req.query.anio) || new Date().getFullYear();
-    const mes = parseInt(req.query.mes) || new Date().getMonth() + 1;
-    const mesesNombres = ["","Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
-    const periodo = `${anio}-${String(mes).padStart(2, '0')}`;
+  // Paso 3: listar calendarios para encontrar el URL correcto del calendario principal
+  // iCloud redirige a un servidor específico (ej: p54-caldav.icloud.com)
+  // Necesitamos usar ese servidor, no caldav.icloud.com
+  const serverBase = calendarHomeUrl.replace(/\/\d+\/calendars\/.*/, '');
 
-    const informe = getInformeMensual(anio, mes);
-    const tc = await getTipoCambio();
+  // Usar el calendario "Blended" que es el que acepta escritura
+  // Descubierto via /test-icloud: /1162805683/calendars/35357308-4779-46F7-B0B3-80B85C106A19/
+  const calendarUrl = `${serverBase}/1162805683/calendars/35357308-4779-46F7-B0B3-80B85C106A19/`;
 
-    const doc = new PDFDocument({ size: 'A4', margin: 50, bufferPages: true });
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="IMPROLUX_${mesesNombres[mes]}_${anio}.pdf"`);
-    doc.pipe(res);
+  // Paso 4: crear el evento via PUT en el calendario
+  const eventUrl = `${calendarUrl}${uid}.ics`;
+  console.log(`📅 Creando evento iCloud en: ${eventUrl}`);
 
-    const colorVerde = '#0B3D7C';
-    const colorGris = '#5C6B7E';
-    const colorNegro = '#10243F';
-    const colorFondo = '#F4F1EA';
-    const colorLinea = '#c8d6c8';
-
-    // ── ENCABEZADO ──
-    doc.rect(0, 0, doc.page.width, 100).fill(colorVerde);
-    doc.fontSize(28).fill('#ffffff').font('Helvetica-Bold')
-       .text('IMPROLUX', 50, 30);
-    doc.fontSize(12).fill('#c8e6c8').font('Helvetica')
-       .text(`Informe Mensual — ${mesesNombres[mes]} ${anio}`, 50, 62);
-    doc.fontSize(9).fill('#a0c8a0')
-       .text(`Generado: ${new Date().toLocaleDateString('es-UY')}${tc ? ` | TC BROU: $${tc.toFixed(2)} UYU/USD` : ''}`, 50, 80);
-
-    let y = 120;
-
-    // ── RESUMEN ──
-    doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-       .text('Resumen del Mes', 50, y);
-    y += 25;
-
-    const neto = informe.totalIngresos - informe.totalEgresos;
-    const kpis = [
-      { label: 'Total Egresos', valor: `$${fmt(informe.totalEgresos)} USD`, color: '#B83232' },
-      { label: 'Total Ingresos', valor: `$${fmt(informe.totalIngresos)} USD`, color: '#1a7a4a' },
-      { label: 'Resultado Neto', valor: `$${fmt(neto)} USD`, color: neto >= 0 ? '#1a7a4a' : '#B83232' },
-    ];
-
-    const kpiWidth = 155;
-    const kpiGap = 12;
-    kpis.forEach((kpi, i) => {
-      const x = 50 + i * (kpiWidth + kpiGap);
-      doc.rect(x, y, kpiWidth, 55).fill(colorFondo).stroke(colorLinea);
-      doc.fontSize(8).fill(colorGris).font('Helvetica').text(kpi.label, x + 10, y + 8, { width: kpiWidth - 20 });
-      doc.fontSize(13).fill(kpi.color).font('Helvetica-Bold').text(kpi.valor, x + 10, y + 26, { width: kpiWidth - 20 });
-    });
-    y += 80;
-
-    // ── DESGLOSE POR CATEGORÍA ──
-    doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-       .text('Gastos por Categoría', 50, y);
-    y += 22;
-
-    // Header
-    doc.rect(50, y, 495, 18).fill(colorVerde);
-    doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-    doc.text('Categoría', 55, y + 5, { width: 180 });
-    doc.text('Egreso', 240, y + 5, { width: 80, align: 'right' });
-    doc.text('Ingreso', 325, y + 5, { width: 80, align: 'right' });
-    doc.text('Presup. Mes', 410, y + 5, { width: 65, align: 'right' });
-    doc.text('% Ejec.', 480, y + 5, { width: 60, align: 'right' });
-    y += 18;
-
-    const categoriasConGasto = informe.rows.filter(r => r.total_egreso > 0 || r.total_ingreso > 0);
-    categoriasConGasto.forEach((r, i) => {
-      if (y > 720) { doc.addPage(); y = 50; }
-      const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-      doc.rect(50, y, 495, 16).fill(bg);
-
-      const presupMes = informe.presupuestoMap[r.concepto];
-      const pct = presupMes ? ((r.total_egreso / presupMes) * 100).toFixed(0) + '%' : '-';
-      const excedido = presupMes && r.total_egreso > presupMes;
-
-      doc.fontSize(8).fill(colorNegro).font('Helvetica');
-      doc.text(r.concepto, 55, y + 4, { width: 180 });
-      doc.fill(r.total_egreso > 0 ? '#B83232' : colorGris)
-         .text(r.total_egreso > 0 ? `$${fmt(r.total_egreso)}` : '-', 240, y + 4, { width: 80, align: 'right' });
-      doc.fill(r.total_ingreso > 0 ? '#1a7a4a' : colorGris)
-         .text(r.total_ingreso > 0 ? `$${fmt(r.total_ingreso)}` : '-', 325, y + 4, { width: 80, align: 'right' });
-      doc.fill(colorGris)
-         .text(presupMes ? `$${fmt(presupMes)}` : '-', 410, y + 4, { width: 65, align: 'right' });
-      doc.fill(excedido ? '#B83232' : colorNegro).font(excedido ? 'Helvetica-Bold' : 'Helvetica')
-         .text(pct + (excedido ? ' ⚠' : ''), 480, y + 4, { width: 60, align: 'right' });
-      y += 16;
-    });
-
-    // Totales
-    doc.rect(50, y, 495, 18).fill(colorVerde);
-    doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-    doc.text('TOTAL', 55, y + 5, { width: 180 });
-    doc.text(`$${fmt(informe.totalEgresos)}`, 240, y + 5, { width: 80, align: 'right' });
-    doc.text(`$${fmt(informe.totalIngresos)}`, 325, y + 5, { width: 80, align: 'right' });
-    const totalPresupMes = Object.values(informe.presupuestoMap).reduce((s, v) => s + v, 0);
-    doc.text(totalPresupMes > 0 ? `$${fmt(totalPresupMes)}` : '-', 410, y + 5, { width: 65, align: 'right' });
-    doc.text(totalPresupMes > 0 ? `${((informe.totalEgresos / totalPresupMes) * 100).toFixed(0)}%` : '-', 480, y + 5, { width: 60, align: 'right' });
-    y += 35;
-
-    // ── TOP 10 MOVIMIENTOS DEL MES ──
-    if (y > 550) { doc.addPage(); y = 50; }
-    const movimientos = db.prepare(`
-      SELECT * FROM transacciones 
-      WHERE fecha LIKE ? 
-      ORDER BY egreso DESC LIMIT 10
-    `).all(`${periodo}-%`);
-
-    if (movimientos.length > 0) {
-      doc.fontSize(15).fill(colorVerde).font('Times-Italic')
-         .text('Top 10 Gastos del Mes', 50, y);
-      y += 22;
-
-      doc.rect(50, y, 495, 18).fill(colorVerde);
-      doc.fontSize(8).fill('#ffffff').font('Helvetica-Bold');
-      doc.text('Fecha', 55, y + 5, { width: 65 });
-      doc.text('Concepto', 125, y + 5, { width: 120 });
-      doc.text('Detalle', 250, y + 5, { width: 150 });
-      doc.text('Monto', 405, y + 5, { width: 80, align: 'right' });
-      y += 18;
-
-      movimientos.forEach((t, i) => {
-        if (y > 720) { doc.addPage(); y = 50; }
-        const bg = i % 2 === 0 ? '#ffffff' : colorFondo;
-        doc.rect(50, y, 495, 16).fill(bg);
-        doc.fontSize(7).fill(colorNegro).font('Helvetica');
-        doc.text(t.fecha, 55, y + 4, { width: 65 });
-        doc.text(t.concepto, 125, y + 4, { width: 120 });
-        doc.text((t.detalle || '').substring(0, 30), 250, y + 4, { width: 150 });
-        doc.fill('#B83232').font('Helvetica-Bold')
-           .text(`$${fmt(t.egreso)}`, 405, y + 4, { width: 80, align: 'right' });
-        y += 16;
-      });
-    }
-
-    // ── PIE DE PÁGINA ──
-    const pages = doc.bufferedPageRange();
-    for (let i = 0; i < pages.count; i++) {
-      doc.switchToPage(i);
-      doc.fontSize(7).fill(colorGris).font('Helvetica')
-         .text(`IMPROLUX — ${mesesNombres[mes]} ${anio} — Página ${i + 1} de ${pages.count}`,
-           50, doc.page.height - 30, { width: doc.page.width - 100, align: 'center' });
-    }
-
-    doc.end();
-  } catch (err) {
-    console.error("Error generando PDF mensual:", err);
-    res.status(500).json({ error: "Error generando el informe PDF mensual" });
-  }
-});
-
-// ── BACKUP CSV ────────────────────────────────────────────────────────────────
-app.get("/api/backup", (req, res) => {
-  try {
-    const hoy = new Date().toISOString().slice(0, 10);
-    const rows = db.prepare("SELECT * FROM transacciones ORDER BY fecha ASC, id ASC").all();
-
-    // Header CSV
-    const headers = ["id","fecha","concepto","detalle","ingreso","egreso","proveedor","es_cc","tc","fuente","created_at"];
-    const csvLines = [headers.join(",")];
-
-    for (const r of rows) {
-      const line = headers.map(h => {
-        let val = r[h] ?? "";
-        val = String(val).replace(/"/g, '""');
-        if (String(val).includes(",") || String(val).includes('"') || String(val).includes("\n")) {
-          val = `"${val}"`;
-        }
-        return val;
-      });
-      csvLines.push(line.join(","));
-    }
-
-    const csv = csvLines.join("\n");
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="IMPROLUX_backup_${hoy}.csv"`);
-    res.send(csv);
-  } catch (err) {
-    console.error("Error generando backup:", err);
-    res.status(500).json({ error: "Error generando backup" });
-  }
-});
-
-// Backup de todas las tablas (ZIP-like: múltiples CSVs en una sola descarga)
-app.get("/api/backup-completo", (req, res) => {
-  try {
-    const hoy = new Date().toISOString().slice(0, 10);
-
-    function tableToCsv(tableName) {
-      const rows = db.prepare(`SELECT * FROM ${tableName}`).all();
-      if (!rows.length) return "";
-      const headers = Object.keys(rows[0]);
-      const lines = [headers.join(",")];
-      for (const r of rows) {
-        const line = headers.map(h => {
-          let val = r[h] ?? "";
-          val = String(val).replace(/"/g, '""');
-          if (String(val).includes(",") || String(val).includes('"') || String(val).includes("\n")) val = `"${val}"`;
-          return val;
-        });
-        lines.push(line.join(","));
-      }
-      return lines.join("\n");
-    }
-
-    const tablas = ["transacciones", "cuentas_corrientes", "cheques", "inversores", "presupuestos"];
-    const separador = "\n\n========================================\n";
-    let contenido = "";
-
-    for (const t of tablas) {
-      const csv = tableToCsv(t);
-      if (csv) {
-        contenido += `=== TABLA: ${t.toUpperCase()} ===\n${csv}${separador}`;
-      }
-    }
-
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="IMPROLUX_backup_completo_${hoy}.csv"`);
-    res.send(contenido);
-  } catch (err) {
-    console.error("Error generando backup completo:", err);
-    res.status(500).json({ error: "Error generando backup" });
-  }
-});
-
-// ── HEALTH CHECK ──────────────────────────────────────────────────────────────
-app.get("/api/dividendos", (req, res) => {
-  const pablo = db.prepare(`SELECT COALESCE(SUM(monto),0) as total FROM dividendos WHERE LOWER(socio) LIKE '%pablo%'`).get().total;
-  const joni  = db.prepare(`SELECT COALESCE(SUM(monto),0) as total FROM dividendos WHERE LOWER(socio) LIKE '%jonatan%' OR LOWER(socio) LIKE '%astolfo%'`).get().total;
-  const historial = db.prepare(`SELECT * FROM dividendos ORDER BY fecha DESC`).all();
-  const porMes = {};
-  historial.forEach(d => {
-    const mes = d.fecha.slice(0,7);
-    if (!porMes[mes]) porMes[mes] = { pablo: 0, joni: 0 };
-    if (d.socio.toLowerCase().includes('pablo')) porMes[mes].pablo += d.monto;
-    else porMes[mes].joni += d.monto;
+  const response = await axios({
+    method: 'PUT',
+    url: eventUrl,
+    auth: { username: user, password: pass },
+    headers: {
+      'Content-Type': 'text/calendar; charset=utf-8',
+      'If-None-Match': '*'
+    },
+    data: vcalendar,
+    timeout: 15000
   });
-  res.json({ pablo, joni, total: pablo + joni, historial, por_mes: porMes });
-});
 
-// ── API LOTES Y LABOREOS ──────────────────────────────────────────────────────
-
-
-app.post("/api/lotes", (req, res) => {
-  const { nombre, hectareas, ha_sembrables, notas, campo } = req.body;
-  if (!nombre) return res.status(400).json({ error: 'Falta nombre' });
-  try {
-    const r = db.prepare("INSERT INTO lotes (nombre,hectareas,ha_sembrables,notas,campo) VALUES (?,?,?,?,?)").run(nombre.toUpperCase(), hectareas||0, ha_sembrables||0, notas||'', (campo||'LA AMISTAD').toUpperCase());
-    res.json({ id: r.lastInsertRowid, nombre: nombre.toUpperCase() });
-  } catch(e) {
-    if (String(e.message).includes('UNIQUE')) return res.status(400).json({ error: 'Ya existe un lote con ese nombre' });
-    res.status(400).json({ error: e.message });
-  }
-});
-
-
-
-// Historial de un lote: todas las órdenes que lo tocan (incluye multi-lote "A + B + C")
-
-
-
-
-
-
-
-
-// Ejecutar item específico (shortcut)
-
-// Desejecutar item
-
-
-// ══════════════════════════════════════════════════════════════════════════════
-// ── API STOCK DE PRODUCTOS (v4.3) ─────────────────────────────────────────────
-// ══════════════════════════════════════════════════════════════════════════════
-
-app.post("/api/stock", (req, res) => {
-  const { nombre, rubro, categoria, unidad, cantidad, precio_unitario, notas, campo } = req.body;
-  if (!nombre) return res.status(400).json({ error: 'Falta nombre' });
-  try {
-    const r = db.prepare("INSERT INTO stock_productos (nombre,rubro,categoria,unidad,cantidad,precio_unitario,notas,campo) VALUES (?,?,?,?,?,?,?,?)")
-      .run(nombre.toUpperCase(), (rubro||'AGRICOLA').toUpperCase(), (categoria||'OTRO').toUpperCase(), unidad||'kg', parseFloat(cantidad)||0, parseFloat(precio_unitario)||0, notas||'', (campo||'LA AMISTAD').toUpperCase());
-    // Registrar la carga inicial como movimiento ENTRADA (si hay cantidad)
-    if ((parseFloat(cantidad)||0) > 0) {
-      const hoy = new Date().toISOString().slice(0,10);
-      db.prepare("INSERT INTO stock_movimientos (producto_id,fecha,tipo,cantidad,precio_unitario,notas) VALUES (?,?,'ENTRADA',?,?,?)")
-        .run(r.lastInsertRowid, hoy, parseFloat(cantidad)||0, parseFloat(precio_unitario)||0, 'Carga inicial');
-    }
-    res.json({ id: r.lastInsertRowid, nombre: nombre.toUpperCase() });
-  } catch(e) {
-    if (String(e.message).includes('UNIQUE')) return res.status(400).json({ error: 'Ya existe un producto con ese nombre' });
-    res.status(400).json({ error: e.message });
-  }
-});
-
-
-
-// ENTRADA de stock (compra / reposición) — recalcula costo promedio ponderado
-// COMPRA de insumo: genera egreso en el flujo + entrada al stock (un solo paso)
-
-// LISTA de productos de stock (para que ADE elija al aplicar sanidad)
-
-// Los retiros y aportes de socios se informan aparte del gasto operativo.
-function movimientosNoOperativos(desde, hasta) {
-  const filas = db.prepare(`
-    SELECT concepto, SUM(egreso) AS egreso, SUM(ingreso) AS ingreso, COUNT(*) AS n
-    FROM transacciones
-    WHERE fecha >= ? AND fecha <= ? AND upper(COALESCE(concepto,'')) IN (${SQL_NO_OPERATIVOS})
-    GROUP BY concepto ORDER BY egreso DESC`).all(desde, hasta);
-  return {
-    detalle: filas,
-    retirado: filas.reduce((a, f) => a + (f.egreso || 0), 0),
-    aportado: filas.reduce((a, f) => a + (f.ingreso || 0), 0)
-  };
+  console.log(`✅ Evento iCloud creado: ${response.status}`);
+  return { uid, url: eventUrl };
 }
 
-app.get("/api/no-operativos", (req, res) => {
-  const desde = req.query.desde || `${new Date().getFullYear()}-01-01`;
-  const hasta = req.query.hasta || new Date().toISOString().slice(0, 10);
-  try { res.json(movimientosNoOperativos(desde, hasta)); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+// ─── GOOGLE OAUTH2 ───────────────────────────────────────────────────────────
+const { google } = require('googleapis');
+
+const oauth2Client = new google.auth.OAuth2(
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.GOOGLE_CLIENT_SECRET,
+  'https://joniagent-production.up.railway.app/auth/callback'
+);
+
+// Crear tabla para tokens si no existe
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tokens (
+    id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now'))
+  );
+`);
+
+// Cargar token guardado al arrancar
+function cargarToken() {
+  const row = db.prepare('SELECT data FROM tokens WHERE id = ?').get('google');
+  if (row) {
+    const tokens = JSON.parse(row.data);
+    oauth2Client.setCredentials(tokens);
+    console.log('🔑 Token de Google cargado desde DB');
+    return true;
+  }
+  return false;
+}
+
+function guardarToken(tokens) {
+  db.prepare('INSERT OR REPLACE INTO tokens (id, data, updated_at) VALUES (?, ?, datetime(\'now\'))').run('google', JSON.stringify(tokens));
+  oauth2Client.setCredentials(tokens);
+  console.log('💾 Token de Google guardado');
+}
+
+cargarToken();
+
+// Auto-refresh del token
+oauth2Client.on('tokens', (tokens) => {
+  if (tokens.refresh_token || tokens.access_token) {
+    const current = db.prepare('SELECT data FROM tokens WHERE id = ?').get('google');
+    if (current) {
+      const merged = { ...JSON.parse(current.data), ...tokens };
+      guardarToken(merged);
+    }
+  }
+});
+
+// ─── RUTAS DE AUTENTICACIÓN ──────────────────────────────────────────────────
+app.get('/auth/google', (req, res) => {
+  const url = oauth2Client.generateAuthUrl({
+    access_type: 'offline',
+    prompt: 'consent',
+    scope: [
+      'https://www.googleapis.com/auth/gmail.modify',
+      'https://www.googleapis.com/auth/calendar',
+      'https://www.googleapis.com/auth/contacts.readonly',
+      'https://www.googleapis.com/auth/drive.readonly'
+    ]
+  });
+  res.redirect(url);
+});
+
+app.get('/auth/callback', async (req, res) => {
+  const { code } = req.query;
+  if (!code) return res.send('Error: no se recibió código de autorización');
+  try {
+    const { tokens } = await oauth2Client.getToken(code);
+    guardarToken(tokens);
+    res.send(`
+      <h2>✅ ¡Autorización exitosa!</h2>
+      <p>El agente Joni ya tiene acceso a Gmail y Google Calendar.</p>
+      <p>Podés cerrar esta ventana.</p>
+    `);
+  } catch (err) {
+    console.error('Error OAuth:', err);
+    res.send(`Error al obtener token: ${err.message}`);
+  }
 });
 
 
-// APLICACIÓN: descuenta stock por uso (llamado desde ADE al registrar sanidad).
-// Match de nombre: exacto → descuenta; 1 parecido → descuenta y avisa; varios → pregunta; 0 → no encontrado.
-// Permite dejar el stock en negativo, pero lo avisa.
-app.post("/api/stock/aplicar", (req, res) => {
-  const { producto_id, producto, cantidad, fecha, rp, detalle, campo } = req.body;
-  const cant = parseFloat(cantidad) || 0;
-  if (cant <= 0) return res.status(400).json({ error: "La cantidad aplicada debe ser mayor a 0" });
+function agregarRecordatorio(numero, texto, fechaHora) {
+  db.prepare('INSERT INTO recordatorios (numero, texto, fecha_hora) VALUES (?, ?, ?)').run(numero, texto, fechaHora);
+  console.log(`⏰ Recordatorio agendado: ${texto} para ${fechaHora}`);
+}
 
-  const filtroCampo = (rows) => campo ? rows.filter(r => (r.campo || '').toUpperCase() === campo.toUpperCase()) : rows;
+// ─── VERIFICAR TOKEN GOOGLE AL ARRANCAR ──────────────────────────────────────
+async function verificarTokenGoogle() {
+  try {
+    const creds = oauth2Client.credentials;
+    if (!creds || !creds.access_token) {
+      console.log('⚠️ Sin token Google — necesita autorización en /auth/google');
+      return;
+    }
+    // Intentar una llamada simple para verificar
+    const cal = google.calendar({ version: 'v3', auth: oauth2Client });
+    await cal.calendarList.list({ maxResults: 1 });
+    console.log('✅ Token Google válido');
+  } catch (e) {
+    if (e.message?.includes('invalid_grant') || e.message?.includes('Token has been expired')) {
+      console.log('⚠️ Token Google expirado — necesita re-autorización en /auth/google');
+    } else {
+      console.log(`⚠️ Error verificando token Google: ${e.message}`);
+    }
+  }
+}
+setTimeout(verificarTokenGoogle, 3000); // Verificar 3s después de arrancar
 
-  // Ubicar el producto
-  let prod = null;
-  if (producto_id) prod = db.prepare("SELECT * FROM stock_productos WHERE id = ?").get(producto_id);
+// Chequea recordatorios cada minuto
+cron.schedule('* * * * *', async () => {
+  const ahora = new Date().toISOString().slice(0, 16); // YYYY-MM-DDTHH:MM
+  const pendientes = db.prepare(`SELECT * FROM recordatorios WHERE enviado = 0 AND fecha_hora <= ?`).all(ahora);
+  for (const r of pendientes) {
+    try {
+      await enviarWhatsApp(r.numero, `⏰ *Recordatorio:* ${r.texto}`);
+      db.prepare('UPDATE recordatorios SET enviado = 1 WHERE id = ?').run(r.id);
+    } catch (e) {
+      console.error('Error enviando recordatorio:', e.message);
+    }
+  }
+}, { timezone: 'America/Montevideo' });
 
-  if (!prod && producto) {
-    const q = String(producto).trim().toLowerCase();
-    // 1) Match exacto
-    prod = filtroCampo(db.prepare("SELECT * FROM stock_productos WHERE LOWER(nombre) = ?").all(q))[0] || null;
-    // 2) Parecidos: contiene la búsqueda, o la búsqueda contiene el nombre
-    if (!prod) {
-      const todos = filtroCampo(db.prepare("SELECT * FROM stock_productos").all());
-      const parecidos = todos.filter(r => {
-        const n = (r.nombre || '').toLowerCase();
-        return n.includes(q) || q.includes(n) || n.split(/\s+/)[0] === q.split(/\s+/)[0];
+// ─── RESUMEN MATUTINO 7AM ────────────────────────────────────────────────────
+cron.schedule('0 6 * * *', async () => {
+  const numero = process.env.NUMERO_ADMIN;
+  if (!numero) return;
+  console.log('🌅 Generando resumen matutino...');
+  try {
+    const resumen = await generarResumenMatutino();
+    await enviarWhatsApp(numero, resumen);
+  } catch (e) {
+    console.error('Error resumen matutino:', e.message);
+  }
+}, { timezone: 'America/Montevideo' });
+
+async function generarResumenMatutino() {
+  const hoy = new Date().toLocaleDateString('es-UY', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'America/Montevideo' });
+  let partes = [`🌅 *Buenos días Joni!* — ${hoy}\n`];
+
+  // Clima de los 3 campos usando OpenWeatherMap
+  const campos = [
+    { nombre: 'La Posta', lat: -35.62, lon: -58.79 },
+    { nombre: 'Gorchs', lat: -35.77, lon: -58.50 },
+    { nombre: 'Los Talas', lat: -34.90, lon: -54.95 }
+  ];
+
+  partes.push('🌤️ *Clima en los campos:*');
+  for (const campo of campos) {
+    try {
+      const [actual, forecast] = await Promise.all([
+        axios.get(`https://api.openweathermap.org/data/2.5/weather?lat=${campo.lat}&lon=${campo.lon}&appid=${process.env.OPENWEATHER_KEY}&units=metric&lang=es`, { timeout: 8000 }),
+        axios.get(`https://api.openweathermap.org/data/2.5/forecast?lat=${campo.lat}&lon=${campo.lon}&appid=${process.env.OPENWEATHER_KEY}&units=metric&lang=es&cnt=8`, { timeout: 8000 })
+      ]);
+      const c = actual.data;
+      const temps = forecast.data.list.map(f => f.main.temp);
+      const lluvia = forecast.data.list.reduce((a, f) => a + (f.rain?.['3h'] || 0), 0).toFixed(1);
+      const max = Math.max(...temps).toFixed(1);
+      const min = Math.min(...temps).toFixed(1);
+      partes.push(`  📍 *${campo.nombre}:* ${c.main.temp.toFixed(1)}°C, max ${max}° / min ${min}°, lluvia ${lluvia}mm, ${c.weather[0].description}`);
+    } catch (e) {
+      partes.push(`  📍 *${campo.nombre}:* no disponible`);
+    }
+  }
+  partes.push('');
+
+  // IGU — solo los martes
+  const diaSemana = new Date().getDay(); // 0=dom, 1=lun, 2=mar
+  if (diaSemana === 2) {
+    try {
+      const igu = await axios.get(`${process.env.IGU_URL}/api/indice/actual`, {
+        auth: { username: process.env.IGU_USER, password: process.env.IGU_PASS },
+        timeout: 5000
       });
-      if (parecidos.length === 1) {
-        prod = parecidos[0];
-        // se resuelve abajo con aviso de interpretación
-        var interpretado = true;
-      } else if (parecidos.length > 1) {
-        return res.json({
-          ok: false, ambiguo: true, buscado: producto,
-          opciones: parecidos.map(p => ({ id: p.id, nombre: p.nombre, cantidad: p.cantidad, unidad: p.unidad })),
-          mensaje: `Hay varios productos parecidos a "${producto}". ¿Cuál aplicaste?`
-        });
+      const d = igu.data;
+      const valor = d.igu_general || d.valor || d.igu || d.indice;
+      const variacion = d.variacion_diaria ? ` (${d.variacion_diaria > 0 ? '+' : ''}${d.variacion_diaria.toFixed(2)}% día)` : '';
+      if (valor) partes.push(`📊 *IGU:* ${parseFloat(valor).toFixed(4)}${variacion}\n`);
+    } catch (e) { }
+  }
+
+  // Agenda del día
+  try {
+    const { google } = require('googleapis');
+    const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+    const inicio = new Date(); inicio.setHours(0, 0, 0, 0);
+    const fin = new Date(); fin.setHours(23, 59, 59, 999);
+    const res = await calendar.events.list({
+      calendarId: 'primary',
+      timeMin: inicio.toISOString(),
+      timeMax: fin.toISOString(),
+      singleEvents: true,
+      orderBy: 'startTime',
+      maxResults: 10,
+      timeZone: 'America/Montevideo'
+    });
+    const eventos = res.data.items;
+    if (eventos && eventos.length > 0) {
+      partes.push(`📅 *Agenda de hoy:*`);
+      eventos.forEach(e => {
+        const start = e.start.dateTime || e.start.date;
+        const hora = e.start.dateTime
+          ? new Date(start).toLocaleTimeString('es-UY', { timeZone: 'America/Montevideo', hour: '2-digit', minute: '2-digit' })
+          : 'Todo el día';
+        partes.push(`  • ${hora} — ${e.summary}`);
+      });
+      partes.push('');
+    } else {
+      partes.push(`📅 *Agenda:* Sin eventos hoy\n`);
+    }
+  } catch (e) { }
+
+  // Nacimientos del día en cada campo
+  try {
+    const hoyStr = new Date().toISOString().slice(0, 10);
+    for (const campo of ['la_posta', 'angus_del_este']) {
+      const res = await axios.get(`${process.env.GANADERO_URL}/api/animales`, {
+        params: { campo, fecha_nacimiento: hoyStr },
+        timeout: 5000
+      });
+      const animales = res.data?.animales || res.data || [];
+      const nacimientos = Array.isArray(animales) ? animales.filter(a => a.fecha_nacimiento === hoyStr) : [];
+      if (nacimientos.length > 0) {
+        const nombre = campo === 'la_posta' ? 'La Posta' : 'Angus del Este';
+        partes.push(`🐄 *Nacimientos hoy en ${nombre}:* ${nacimientos.length}`);
+        nacimientos.forEach(a => partes.push(`  • ${a.rp || a.caravana || 'Sin ID'} — ${a.categoria || 'ternero'}`));
+        partes.push('');
       }
     }
+  } catch (e) { }
+
+
+  const pendientes = db.prepare(`SELECT * FROM notas WHERE completada = 0 AND (categoria = 'PENDIENTE' OR categoria = 'RECORDATORIO') ORDER BY creada DESC LIMIT 3`).all();
+  if (pendientes.length > 0) {
+    partes.push(`📋 *Pendientes:*`);
+    pendientes.forEach(n => partes.push(`  • ${n.contenido}`));
+    partes.push('');
   }
 
-  if (!prod) return res.status(404).json({ error: `No encontré "${producto}" ni nada parecido en el stock`, no_encontrado: true, buscado: producto });
-
-  const nuevaCantidad = (prod.cantidad || 0) - cant;
-  db.prepare("UPDATE stock_productos SET cantidad = ? WHERE id = ?").run(nuevaCantidad, prod.id);
-  const notas = `Aplicación${rp ? ' RP ' + rp : ''}${detalle ? ' · ' + detalle : ''}`;
-  db.prepare("INSERT INTO stock_movimientos (producto_id,fecha,tipo,cantidad,precio_unitario,notas) VALUES (?,?,'SALIDA',?,?,?)")
-    .run(prod.id, fecha || new Date().toISOString().slice(0, 10), cant, prod.precio_unitario || 0, notas);
-
-  const negativo = nuevaCantidad < 0;
-  const interpretadoDe = (typeof interpretado !== 'undefined' && producto && prod.nombre.toLowerCase() !== String(producto).trim().toLowerCase()) ? producto : null;
-  const costoUnit = prod.precio_unitario || 0;
-  res.json({
-    ok: true, producto: prod.nombre, unidad: prod.unidad,
-    aplicado: cant, restante: Math.round(nuevaCantidad * 100) / 100,
-    // Costo del consumo: ADE lo imputa al animal o al lote sin volver a preguntar.
-    costo_unitario: costoUnit,
-    costo_total: Math.round(cant * costoUnit * 100) / 100,
-    rubro: prod.rubro || 'AGRICOLA', categoria: prod.categoria || null,
-    negativo, interpretado_de: interpretadoDe,
-    aviso: [
-      interpretadoDe ? `📝 Interpreté "${interpretadoDe}" → ${prod.nombre}.` : null,
-      negativo ? `⚠️ Stock de ${prod.nombre} quedó en negativo (${Math.round(nuevaCantidad*100)/100} ${prod.unidad}). Registrá una compra para reponer.` : null
-    ].filter(Boolean).join(' ') || null
-  });
-});
-
-// CONSUMO: ADE avisa la ración diaria de un lote. Mismo efecto que aplicar,
-// pero pensado para lotes (sin RP) y devolviendo siempre el costo.
-app.post("/api/stock/consumo", (req, res) => {
-  const { producto, producto_id, cantidad, fecha, lote, detalle, campo } = req.body;
-  const cant = parseFloat(cantidad) || 0;
-  if (cant <= 0) return res.status(400).json({ error: "La cantidad consumida debe ser mayor a 0" });
-
-  let prod = producto_id ? db.prepare("SELECT * FROM stock_productos WHERE id = ?").get(producto_id) : null;
-  if (!prod && producto) {
-    const q = String(producto).trim().toLowerCase();
-    let rows = db.prepare("SELECT * FROM stock_productos WHERE LOWER(nombre) = ?").all(q);
-    if (campo) rows = rows.filter(r => (r.campo || '').toUpperCase() === campo.toUpperCase());
-    prod = rows[0] || null;
+  // Recordatorios del día
+  const hoyStr = new Date().toISOString().slice(0, 10);
+  const deHoy = db.prepare(`SELECT * FROM recordatorios WHERE enviado = 0 AND fecha_hora LIKE ?`).all(`${hoyStr}%`);
+  if (deHoy.length > 0) {
+    partes.push(`⏰ *Recordatorios de hoy:*`);
+    deHoy.forEach(r => {
+      const hora = r.fecha_hora.slice(11, 16);
+      partes.push(`  • ${hora}: ${r.texto}`);
+    });
+    partes.push('');
   }
-  if (!prod) return res.status(404).json({ error: `No encontré "${producto}" en el stock`, no_encontrado: true });
 
-  const nueva = (prod.cantidad || 0) - cant;
-  const costoUnit = prod.precio_unitario || 0;
-  db.prepare("UPDATE stock_productos SET cantidad = ? WHERE id = ?").run(nueva, prod.id);
-  db.prepare("INSERT INTO stock_movimientos (producto_id,fecha,tipo,cantidad,precio_unitario,notas) VALUES (?,?,'SALIDA',?,?,?)")
-    .run(prod.id, fecha || new Date().toISOString().slice(0, 10), cant, costoUnit,
-         `Consumo${lote ? ' lote ' + lote : ''}${detalle ? ' · ' + detalle : ''}`);
+  partes.push(`_Buen día! 🤝_`);
+  return partes.join('\n');
+}
 
-  res.json({
-    ok: true, producto: prod.nombre, unidad: prod.unidad,
-    consumido: cant, restante: Math.round(nueva * 100) / 100,
-    costo_unitario: costoUnit, costo_total: Math.round(cant * costoUnit * 100) / 100,
-    negativo: nueva < 0,
-    aviso: nueva < 0 ? `⚠️ ${prod.nombre} quedó en negativo (${Math.round(nueva*100)/100} ${prod.unidad}). Cargá una compra.` : null
-  });
-});
+// ─── INFORME SEMANAL LUNES 7AM ────────────────────────────────────────────────
+cron.schedule('0 6 * * 1', async () => {
+  const numero = process.env.NUMERO_ADMIN;
+  if (!numero) return;
+  console.log('📊 Generando informe semanal de lunes...');
+  try {
+    const informe = await generarInformeLunes();
+    await enviarWhatsApp(numero, informe);
+  } catch (e) {
+    console.error('Error informe lunes:', e.message);
+  }
+}, { timezone: 'America/Montevideo' });
 
+async function generarInformeLunes() {
+  let partes = [`📊 *Informe Semanal — Lunes*\n`];
 
-// AJUSTE de stock — fija la cantidad a un valor absoluto (recuento físico)
+  // Informe Videla — gastos e ingresos en kg carne
+  try {
+    const [resumen, mag] = await Promise.all([
+      axios.get(`${process.env.VIDELA_URL}/api/resumen`, { timeout: 8000 }),
+      axios.get(`${process.env.VIDELA_URL}/api/mag`, { timeout: 8000 })
+    ]);
+    const d = resumen.data;
+    const valorKg = mag.data?.actual?.precio_kg || null;
+    partes.push(`🐄 *Videla — Mes actual:*`);
+    partes.push(`  • Egresos: ${d.egresos_mes_kg?.toFixed(2) || 0} kg / ARS ${d.egresos_mes_ars?.toFixed(0) || 0}`);
+    partes.push(`  • Ingresos: ${d.ingresos_mes_kg?.toFixed(2) || 0} kg / ARS ${d.ingresos_mes_ars?.toFixed(0) || 0}`);
+    const saldo = (d.ingresos_mes_kg || 0) - (d.egresos_mes_kg || 0);
+    partes.push(`  • Saldo: ${saldo.toFixed(2)} kg`);
+    if (d.cheques_pendientes > 0) partes.push(`  • Cheques pendientes: ${d.cheques_pendientes} (${d.monto_cheques_kg?.toFixed(2)} kg)`);
+    if (valorKg) partes.push(`  💲 Valor kg carne ref: ARS ${valorKg}`);
+    partes.push('');
+  } catch (e) {
+    partes.push(`🐄 *Videla:* no disponible\n`);
+  }
 
-
-// ══════════════════════════════════════════════════════════════════════════════
-// ── API ÓRDENES DE TRABAJO (v4.3) ─────────────────────────────────────────────
-// ══════════════════════════════════════════════════════════════════════════════
-
-
-app.post("/api/ordenes", (req, res) => {
-  const { lote, lotes, titulo, anio, ciclo, numero, notas, hectareas } = req.body;
-  const anioFinal = parseInt(anio) || new Date().getFullYear();
-  const numFinal = numero ? parseInt(numero) : getNextNumeroOrden(anioFinal);
-  let loteStr = '';
-  let ha = parseFloat(hectareas);
-  if (Array.isArray(lotes) && lotes.length) {
-    // Varios lotes: uno el nombre con " + " y sumo las ha aprovechables de cada uno
-    const names = lotes.map(n => String(n).toUpperCase().trim()).filter(Boolean);
-    loteStr = names.join(' + ');
-    if (isNaN(ha) || ha === 0) {
-      ha = names.reduce((s, n) => {
-        const lt = db.prepare("SELECT ha_sembrables FROM lotes WHERE nombre = ?").get(n);
-        return s + (parseFloat(lt?.ha_sembrables) || 0);
-      }, 0);
+  // Informe Improlux — gastos y salidas de la semana
+  try {
+    const [transacciones, resumen] = await Promise.all([
+      axios.get(`${process.env.IMPROLUX_URL}/api/transacciones`, { params: { limite: 10 }, timeout: 8000 }),
+      axios.get(`${process.env.IMPROLUX_URL}/api/resumen`, { timeout: 8000 })
+    ]);
+    const movs = transacciones.data || [];
+    const r = resumen.data;
+    partes.push(`💼 *Improlux — Mes actual:*`);
+    partes.push(`  • Egresos: USD ${parseFloat(r.egresos_mes || 0).toFixed(2)}`);
+    partes.push(`  • Ingresos: USD ${parseFloat(r.ingresos_mes || 0).toFixed(2)}`);
+    const saldo = (r.ingresos_mes || 0) - (r.egresos_mes || 0);
+    partes.push(`  • Saldo: USD ${parseFloat(saldo).toFixed(2)}`);
+    if (r.cheques_pendientes > 0) partes.push(`  • Cheques pendientes: ${r.cheques_pendientes} (USD ${parseFloat(r.monto_cheques || 0).toFixed(2)})`);
+    if (Array.isArray(movs) && movs.length > 0) {
+      partes.push(`  Últimos movimientos:`);
+      movs.slice(0, 5).forEach(m => {
+        const tipo = m.egreso > 0 ? '↓' : '↑';
+        const monto = m.egreso > 0 ? m.egreso : m.ingreso;
+        partes.push(`  ${tipo} ${m.concepto} ${m.detalle ? `(${m.detalle})` : ''}: USD ${parseFloat(monto).toFixed(2)}`);
+      });
     }
-  } else {
-    loteStr = lote ? lote.toUpperCase() : '';
-    if ((isNaN(ha) || ha === 0) && loteStr) {
-      const lt = db.prepare("SELECT ha_sembrables FROM lotes WHERE nombre = ?").get(loteStr);
-      ha = parseFloat(lt?.ha_sembrables) || 0;
+    partes.push('');
+  } catch (e) {
+    partes.push(`💼 *Improlux:* no disponible\n`);
+  }
+
+  // Novedades de los campos ganaderos — semana anterior
+  const inicioSemana = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const finSemana = new Date().toISOString().slice(0, 10);
+
+  for (const campo of ['la_posta', 'angus_del_este']) {
+    const nombre = campo === 'la_posta' ? 'La Posta' : 'Angus del Este';
+    try {
+      // Pesadas de la semana con limite y filtro manual
+      const [pesadasRes, sanidadRes, animalesRes] = await Promise.all([
+        axios.get(`${process.env.GANADERO_URL}/api/pesadas`, { params: { campo, limite: 500 }, timeout: 5000 }),
+        axios.get(`${process.env.GANADERO_URL}/api/sanidad`, { params: { campo, limite: 500 }, timeout: 5000 }),
+        axios.get(`${process.env.GANADERO_URL}/api/animales`, { params: { campo, limite: 500 }, timeout: 5000 })
+      ]);
+
+      const pesadas = (pesadasRes.data || []).filter(p => p.fecha >= inicioSemana);
+      const sanidad = (sanidadRes.data || []).filter(s => s.fecha >= inicioSemana);
+      const nacimientos = (animalesRes.data?.animales || animalesRes.data || []).filter(a => a.fecha_nacimiento >= inicioSemana);
+
+      if (nacimientos.length > 0 || sanidad.length > 0 || pesadas.length > 0) {
+        partes.push(`🐄 *Novedades ${nombre} (${inicioSemana} al ${finSemana}):*`);
+        if (nacimientos.length > 0) {
+          partes.push(`  • 🍼 Nacimientos: ${nacimientos.length}`);
+          nacimientos.slice(0, 3).forEach(a => partes.push(`    - ${a.rp || a.caravana || 'Sin ID'} (${a.categoria || 'ternero'})`));
+        }
+        if (sanidad.length > 0) {
+          partes.push(`  • 💉 Tratamientos: ${sanidad.length}`);
+          // Agrupar por tipo de tratamiento
+          const porTipo = sanidad.reduce((acc, s) => { acc[s.producto || s.tipo || 'Otro'] = (acc[s.producto || s.tipo || 'Otro'] || 0) + 1; return acc; }, {});
+          Object.entries(porTipo).slice(0, 3).forEach(([tipo, cant]) => partes.push(`    - ${tipo}: ${cant}`));
+        }
+        if (pesadas.length > 0) {
+          partes.push(`  • ⚖️ Pesadas: ${pesadas.length} animales`);
+          const promedio = pesadas.reduce((a, p) => a + (parseFloat(p.peso) || 0), 0) / pesadas.length;
+          partes.push(`    - Peso promedio: ${promedio.toFixed(1)} kg`);
+        }
+        partes.push('');
+      } else {
+        partes.push(`🐄 *${nombre}:* Sin novedades esta semana\n`);
+      }
+    } catch (e) {
+      console.error(`Error novedades ${nombre}:`, e.message);
     }
   }
-  ha = ha || 0;
-  const r = db.prepare("INSERT INTO ordenes_trabajo (numero,anio,lote,titulo,ciclo,hectareas,estado,notas,campo,tipo_implantacion) VALUES (?,?,?,?,?,?,'PLANIFICADA',?,?,?)")
-    .run(numFinal, anioFinal, loteStr, titulo||'', ciclo||'', ha, notas||'', (req.body.campo||'LA AMISTAD').toUpperCase(),
-         (req.body.tipo_implantacion||'').toUpperCase()||null);
-  res.json({ id: r.lastInsertRowid, numero: numFinal, anio: anioFinal, hectareas: ha, numero_display: `${numFinal}/${anioFinal}` });
-});
 
-app.put("/api/ordenes/:id", (req, res) => {
-  const { lote, titulo, ciclo, estado, notas, hectareas, anio, numero, tipo_implantacion } = req.body;
-  // Vacío = no implanta nada. Se guarda como NULL para que ADE lo saltee.
-  if (tipo_implantacion !== undefined) {
-    db.prepare("UPDATE ordenes_trabajo SET tipo_implantacion = ? WHERE id = ?")
-      .run((tipo_implantacion || '').toUpperCase() || null, req.params.id);
+  return partes.join('\n');
+}
+
+app.post('/webhook', async (req, res) => {
+  res.status(200).send('OK'); // Responde rápido a Twilio
+
+  const { From, Body, MediaUrl0, MediaContentType0, NumMedia } = req.body;
+  const numero = From?.replace('whatsapp:', '');
+
+  if (!numero) return;
+
+  console.log(`📨 Mensaje de ${numero}: ${Body || '[media]'}`);
+
+  // Detectar si es el número de Tami
+  const mujerNumero = process.env.MUJER_NUMERO?.trim();
+  const esTami = mujerNumero && numero === mujerNumero;
+  console.log(`👤 Número: "${numero}" | Tami configurada: "${mujerNumero}" | esTami: ${esTami}`);
+
+  try {
+    let textoParaProcesar = Body || '';
+
+    // Si hay audio → Whisper
+    if (NumMedia > 0 && MediaContentType0?.includes('audio')) {
+      console.log('🎤 Transcribiendo audio...');
+      const transcripcion = await transcribirAudio(MediaUrl0);
+      if (transcripcion) {
+        textoParaProcesar = transcripcion;
+        console.log(`📝 Transcripción: ${transcripcion}`);
+      } else {
+        await enviarWhatsApp(numero, '❌ No pude transcribir el audio. Mandame el mensaje en texto.');
+        return;
+      }
+    }
+
+    // Si hay imagen → Visión
+    if (NumMedia > 0 && MediaContentType0?.includes('image')) {
+      console.log('📸 Analizando imagen...');
+      const descripcion = await analizarImagen(MediaUrl0);
+      if (descripcion) {
+        textoParaProcesar = `[IMAGEN RECIBIDA]\n${descripcion}\n\n${Body || ''}`.trim();
+      }
+    }
+
+    if (!textoParaProcesar.trim()) {
+      await enviarWhatsApp(numero, '¿En qué te puedo ayudar?');
+      return;
+    }
+
+    // Rutear según quién escribe
+    let respuesta;
+    if (esTami) {
+      console.log(`👩 Mensaje de Tami — usando modo simplificado`);
+      respuesta = await procesarMensajeTami(numero, textoParaProcesar);
+    } else {
+      respuesta = await procesarMensaje(numero, textoParaProcesar);
+    }
+
+    await enviarWhatsApp(numero, respuesta);
+
+  } catch (err) {
+    console.error('Error procesando mensaje:', err);
+    await enviarWhatsApp(numero, '❌ Hubo un error. Intenta de nuevo.');
   }
-  const o = db.prepare("SELECT * FROM ordenes_trabajo WHERE id=?").get(req.params.id);
-  if (!o) return res.status(404).json({ error: 'Orden no encontrada' });
-  const fields = {};
-  if (lote !== undefined) fields.lote = lote ? lote.toUpperCase() : '';
-  if (titulo !== undefined) fields.titulo = titulo;
-  if (ciclo !== undefined) fields.ciclo = ciclo;
-  if (estado !== undefined) fields.estado = estado;
-  if (notas !== undefined) fields.notas = notas;
-  if (hectareas !== undefined) fields.hectareas = parseFloat(hectareas) || 0;
-  if (anio !== undefined) fields.anio = parseInt(anio) || o.anio;
-  if (numero !== undefined) fields.numero = parseInt(numero) || o.numero;
-  if (!Object.keys(fields).length) return res.status(400).json({ error: 'Nada que actualizar' });
-  const sets = Object.keys(fields).map(k => `${k}=?`).join(',');
-  db.prepare(`UPDATE ordenes_trabajo SET ${sets} WHERE id=?`).run(...Object.values(fields), req.params.id);
-  // Si cambiaron las ha, recalculo los items cargados por dosis
-  if (hectareas !== undefined) { recomputarDosisOrden(req.params.id); recalcularOrden(req.params.id); }
-  res.json({ ok: true });
+});
+
+// ─── HELPER ENVÍO WHATSAPP ────────────────────────────────────────────────────
+async function enviarWhatsApp(numero, mensaje) {
+  // WhatsApp tiene límite de 1600 caracteres
+  const chunks = [];
+  for (let i = 0; i < mensaje.length; i += 1500) {
+    chunks.push(mensaje.slice(i, i + 1500));
+  }
+
+  for (const chunk of chunks) {
+    await twilioClient.messages.create({
+      from: process.env.TWILIO_FROM,
+      to: `whatsapp:${numero}`,
+      body: chunk
+    });
+  }
+}
+
+// ─── TEST ENDPOINTS ───────────────────────────────────────────────────────────
+// ─── TEST ICLOUD TAMI ────────────────────────────────────────────────────────
+app.get('/test-icloud-tami', async (req, res) => {
+  const user = process.env.MUJER_ICLOUD_USER;
+  const pass = process.env.MUJER_ICLOUD_PASS;
+  const log = [];
+  if (!user || !pass) return res.send('❌ MUJER_ICLOUD_USER o MUJER_ICLOUD_PASS no están configurados');
+  log.push(`✅ Credenciales presentes: ${user}`);
+  try {
+    const r1 = await axios({ method: 'PROPFIND', url: 'https://caldav.icloud.com/', auth: { username: user, password: pass }, headers: { 'Content-Type': 'application/xml', 'Depth': '0' }, data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>`, timeout: 10000, validateStatus: () => true });
+    log.push(`PROPFIND raíz → HTTP ${r1.status}`);
+    if (r1.status !== 207) { log.push(`❌ ${String(r1.data).slice(0,200)}`); return res.type('text/plain').send(log.join('\n')); }
+    const principalMatch = String(r1.data).match(/<href[^>]*>([^<]+\/principal\/)<\/href>/);
+    const principalPath = principalMatch?.[1];
+    log.push(`✅ Principal: ${principalPath}`);
+    const r2 = await axios({ method: 'PROPFIND', url: `https://caldav.icloud.com${principalPath}`, auth: { username: user, password: pass }, headers: { 'Content-Type': 'application/xml', 'Depth': '0' }, data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>`, timeout: 10000, validateStatus: () => true });
+    const homeMatch = String(r2.data).match(/<href[^>]*>([^<]+\/calendars\/)<\/href>/);
+    const homePath = homeMatch?.[1];
+    log.push(`✅ Calendar home: ${homePath}`);
+    if (homePath) {
+      const homeUrl = homePath.startsWith('http') ? homePath : `https://caldav.icloud.com${homePath}`;
+      const serverBase = homeUrl.match(/^(https?:\/\/[^/]+)/)?.[1] || 'https://caldav.icloud.com';
+      const r3 = await axios({ method: 'PROPFIND', url: homeUrl, auth: { username: user, password: pass }, headers: { 'Content-Type': 'application/xml', 'Depth': '1' }, data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/></d:prop></d:propfind>`, timeout: 10000, validateStatus: () => true });
+      const responses = String(r3.data).match(/<response[^>]*>[\s\S]*?<\/response>/g) || [];
+      const calendarios = [];
+      for (const resp of responses) {
+        const hrefM = resp.match(/<href[^>]*>([^<]+)<\/href>/);
+        const nameM = resp.match(/<displayname[^>]*>([^<]*)<\/displayname>/);
+        if (hrefM && resp.includes('calendar') && !resp.includes('addressbook')) {
+          calendarios.push({ href: hrefM[1], name: nameM?.[1] || '(sin nombre)' });
+          log.push(`  📅 "${nameM?.[1] || '(sin nombre)'}" → ${hrefM[1]}`);
+        }
+      }
+      // Probar PUT en cada calendario
+      for (const cal of calendarios) {
+        if (cal.href.includes('inbox') || cal.href.includes('outbox') || cal.href.includes('notification')) continue;
+        const calUrl = cal.href.startsWith('http') ? cal.href : `${serverBase}${cal.href}`;
+        const uid = require('crypto').randomUUID();
+        const hoy = new Date().toISOString().slice(0,10).replace(/-/g,'');
+        const vcal = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//JoniAgent//Test//ES\nBEGIN:VEVENT\nUID:${uid}\nDTSTAMP:${new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'')}\nDTSTART;TZID=America/Montevideo:${hoy}T120000\nDTEND;TZID=America/Montevideo:${hoy}T130000\nSUMMARY:Test JoniAgent Tami\nEND:VEVENT\nEND:VCALENDAR`;
+        const r4 = await axios({ method: 'PUT', url: `${calUrl}${uid}.ics`, auth: { username: user, password: pass }, headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' }, data: vcal, timeout: 10000, validateStatus: () => true });
+        log.push(`  PUT "${cal.name}" → HTTP ${r4.status}${r4.status >= 200 && r4.status < 300 ? ' ✅ FUNCIONA — CALENDAR_PATH: ' + cal.href : ''}`);
+        if (r4.status >= 200 && r4.status < 300) break;
+      }
+    }
+  } catch (e) { log.push(`❌ ${e.message}`); }
+  res.type('text/plain').send(log.join('\n'));
+});
+
+// ─── TEST ICLOUD ──────────────────────────────────────────────────────────────
+app.get('/test-icloud', async (req, res) => {
+  const user = process.env.ICLOUD_USER;
+  const pass = process.env.ICLOUD_PASS;
+  const log = [];
+
+  if (!user || !pass) {
+    return res.send('❌ ICLOUD_USER o ICLOUD_PASS no están configurados en Railway');
+  }
+  log.push(`✅ Credenciales presentes: ${user}`);
+
+  try {
+    // Paso 1: PROPFIND raíz → obtener principal
+    const r1 = await axios({
+      method: 'PROPFIND', url: 'https://caldav.icloud.com/',
+      auth: { username: user, password: pass },
+      headers: { 'Content-Type': 'application/xml', 'Depth': '0' },
+      data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>`,
+      timeout: 10000, validateStatus: () => true
+    });
+    log.push(`PROPFIND raíz → HTTP ${r1.status}`);
+    if (r1.status !== 207) {
+      log.push(`❌ Falló: ${String(r1.data).slice(0, 200)}`);
+      return res.type('text/plain').send(log.join('\n'));
+    }
+    const principalMatch = String(r1.data).match(/<href[^>]*>([^<]+\/principal\/)<\/href>/);
+    const principalPath = principalMatch?.[1];
+    log.push(`✅ Principal: ${principalPath}`);
+
+    // Paso 2: PROPFIND en principal → obtener calendar-home-set
+    const r2 = await axios({
+      method: 'PROPFIND', url: `https://caldav.icloud.com${principalPath}`,
+      auth: { username: user, password: pass },
+      headers: { 'Content-Type': 'application/xml', 'Depth': '0' },
+      data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>`,
+      timeout: 10000, validateStatus: () => true
+    });
+    log.push(`PROPFIND principal → HTTP ${r2.status}`);
+    const homeMatch = String(r2.data).match(/<href[^>]*>([^<]+\/calendars\/)<\/href>/);
+    const homePath = homeMatch?.[1];
+    log.push(`✅ Calendar home: ${homePath}`);
+    if (homePath) {
+      const homeUrl = homePath.startsWith('http') ? homePath : `https://caldav.icloud.com${homePath}`;
+      log.push(`URL completa: ${homeUrl}`);
+
+      // Paso 3: listar calendarios disponibles via PROPFIND
+      const r3 = await axios({
+        method: 'PROPFIND', url: homeUrl,
+        auth: { username: user, password: pass },
+        headers: { 'Content-Type': 'application/xml', 'Depth': '1' },
+        data: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/></d:prop></d:propfind>`,
+        timeout: 10000, validateStatus: () => true
+      });
+      log.push(`PROPFIND calendarios → HTTP ${r3.status}`);
+
+      // Extraer todos los calendarios (href + displayname)
+      const xmlCals = String(r3.data);
+      const responses = xmlCals.match(/<response[^>]*>[\s\S]*?<\/response>/g) || [];
+      const calendarios = [];
+      for (const resp of responses) {
+        const hrefM = resp.match(/<href[^>]*>([^<]+)<\/href>/);
+        const nameM = resp.match(/<displayname[^>]*>([^<]*)<\/displayname>/);
+        const isCalendar = resp.includes('calendar') && !resp.includes('addressbook');
+        if (hrefM && isCalendar) {
+          const calHref = hrefM[1];
+          const calName = nameM?.[1] || '(sin nombre)';
+          if (calHref !== homePath && calHref !== '/') {
+            calendarios.push({ href: calHref, name: calName });
+            log.push(`  📅 Calendario: "${calName}" → ${calHref}`);
+          }
+        }
+      }
+
+      if (calendarios.length === 0) {
+        log.push(`⚠️ No se encontraron calendarios. XML completo:\n${xmlCals.slice(0, 800)}`);
+      } else {
+        // Paso 4: crear evento en el primer calendario disponible
+        const cal = calendarios[0];
+        const calUrl = cal.href.startsWith('http') ? cal.href : `https://p54-caldav.icloud.com${cal.href}`;
+        const { v4: uuidTest } = require('uuid');
+        const uid = uuidTest();
+        const hoy = new Date().toISOString().slice(0,10).replace(/-/g,'');
+        const vcal = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//JoniAgent//Test//ES\nBEGIN:VEVENT\nUID:${uid}\nDTSTAMP:${new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'')}\nDTSTART;TZID=America/Montevideo:${hoy}T120000\nDTEND;TZID=America/Montevideo:${hoy}T130000\nSUMMARY:Test JoniAgent\nEND:VEVENT\nEND:VCALENDAR`;
+        const r4 = await axios({
+          method: 'PUT', url: `${calUrl}${uid}.ics`,
+          auth: { username: user, password: pass },
+          headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' },
+          data: vcal, timeout: 10000, validateStatus: () => true
+        });
+        log.push(`PUT en "${cal.name}" → HTTP ${r4.status}`);
+        if (r4.status >= 200 && r4.status < 300) {
+          log.push(`✅ EVENTO CREADO — buscá "Test JoniAgent" en el iPhone`);
+          log.push(`CALENDAR_URL para guardar en config: ${calUrl}`);
+        } else {
+          log.push(`❌ Error HTTP ${r4.status}: ${String(r4.data).slice(0, 600)}`);
+          // Probar con los otros calendarios
+          log.push(`\nProbando con otros calendarios...`);
+          for (const calAlt of calendarios.slice(1, 5)) {
+            const calAltUrl = calAlt.href.startsWith('http') ? calAlt.href : `https://p54-caldav.icloud.com${calAlt.href}`;
+            if (calAlt.href.includes('inbox') || calAlt.href.includes('outbox') || calAlt.href.includes('notification')) continue;
+            const uid2 = require('crypto').randomUUID();
+            const rAlt = await axios({
+              method: 'PUT', url: `${calAltUrl}${uid2}.ics`,
+              auth: { username: user, password: pass },
+              headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' },
+              data: vcal.replace(uid, uid2), timeout: 10000, validateStatus: () => true
+            });
+            log.push(`  "${calAlt.name}" (${calAlt.href}) → HTTP ${rAlt.status}${rAlt.status >= 200 && rAlt.status < 300 ? ' ✅ FUNCIONA' : ': ' + String(rAlt.data).slice(0,100)}`);
+            if (rAlt.status >= 200 && rAlt.status < 300) break;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    log.push(`❌ Error: ${e.message}`);
+  }
+
+  res.type('text/plain').send(log.join('\n'));
+});
+
+app.get('/test-resumen', async (req, res) => {
+  res.send('Enviando resumen diario... revisá tu WhatsApp.');
+  try {
+    const resumen = await generarResumenMatutino();
+    await enviarWhatsApp(process.env.NUMERO_ADMIN, resumen);
+  } catch (e) { console.error('Error test resumen:', e.message); }
+});
+
+app.get('/test-lunes', async (req, res) => {
+  res.send('Enviando informe de lunes... revisá tu WhatsApp.');
+  try {
+    const informe = await generarInformeLunes();
+    await enviarWhatsApp(process.env.NUMERO_ADMIN, informe);
+  } catch (e) { console.error('Error test lunes:', e.message); }
 });
 
 
-// Registrar un cambio manual en la bitácora de la orden
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', agente: 'Joni Agent v1.0', timestamp: new Date().toISOString() });
+});
 
-// ── ITEMS DE LA ORDEN ──
-
-// Editar item — registra el cambio en la bitácora
-
-
-// EJECUTAR item — descuenta stock (si es INSUMO con producto) y marca ejecutado
-
-// DESEJECUTAR item — repone el stock descontado
-
-app.get("/", (req, res) => res.json({ status: "IMPROLUX Bot activo 🟢", version: "4.31.0-cc-desglose" }));
-
+// ─── ARRANQUE ─────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`IMPROLUX Bot v4.26.0-pendientes corriendo en puerto ${PORT}`);
-  scheduleInformeMensual();
+  console.log(`🤖 Joni Agent v1.0 corriendo en puerto ${PORT}`);
+  console.log(`📡 Webhook: POST /webhook`);
+  console.log(`💚 Health: GET /health`);
 });
